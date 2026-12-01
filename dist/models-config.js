@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { z } from 'zod';
 import { JSON_RPC_ERROR_CODES, RpcError, isRecord } from './types.js';
 export const OI_EFFORT_LEVELS = [
@@ -95,6 +98,46 @@ export function filterModelsByProvider(models, providers) {
     if (providers.size === 0)
         return [...models];
     return models.filter((model) => providers.has(providerOf(model.modelId)));
+}
+/** `$XDG_CONFIG_HOME/oi/config.json`, else `~/.config/oi/config.json`. */
+export function oiConfigPath(env = process.env) {
+    const xdg = env['XDG_CONFIG_HOME']?.trim();
+    if (xdg && xdg.length > 0)
+        return path.join(xdg, 'oi', 'config.json');
+    return path.join(os.homedir(), '.config', 'oi', 'config.json');
+}
+/**
+ * Providers the user declared in oi's own config file. This is the "models"
+ * config a user edits, so it doubles as the default model-picker scope: a
+ * setup that only defines `cpamp` should not advertise oi's 8000-model
+ * models.dev catalog. Returns an empty set when the file is missing, unreadable
+ * or declares no providers (callers then keep the full catalog).
+ */
+export function loadConfiguredProviders(env = process.env) {
+    try {
+        const parsed = JSON.parse(readFileSync(oiConfigPath(env), 'utf8'));
+        if (!isRecord(parsed) || !isRecord(parsed['providers']))
+            return new Set();
+        return new Set(Object.keys(parsed['providers']).filter((id) => id.length > 0));
+    }
+    catch {
+        return new Set();
+    }
+}
+/**
+ * Resolves the model-picker scope:
+ * - `OI_MODEL_PROVIDERS=*` → the whole oi catalog;
+ * - an explicit list → exactly those providers;
+ * - unset → providers from oi's own `config.json`, or the whole catalog when it
+ *   declares none (backward compatible).
+ */
+export function resolveModelProviderFilter(raw, env = process.env) {
+    const trimmed = raw?.trim() ?? '';
+    if (trimmed === '*')
+        return new Set();
+    if (trimmed.length > 0)
+        return parseModelProviderFilter(trimmed);
+    return loadConfiguredProviders(env);
 }
 export function mergeModelConfigOptions(rawConfigOptions, catalogModels) {
     if (!Array.isArray(rawConfigOptions))

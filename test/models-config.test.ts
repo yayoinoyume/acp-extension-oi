@@ -1,10 +1,15 @@
 import { describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   buildModelReasoningEfforts,
   filterModelsByProvider,
+  loadConfiguredProviders,
   mergeModelConfigOptions,
   parseModelProviderFilter,
   parseSessionConfigMeta,
+  resolveModelProviderFilter,
 } from '../src/models-config.js';
 import { JSON_RPC_ERROR_CODES, RpcError } from '../src/types.js';
 
@@ -102,5 +107,35 @@ describe('model provider allowlist', () => {
       'cpamp/group/auto-glm-5-3-flash',
     ]);
     expect(filterModelsByProvider(models, new Set())).toHaveLength(3);
+  });
+});
+
+describe('provider scope resolution', () => {
+  it('uses providers declared in oi config.json when no env override is set', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'oi-cfg-'));
+    try {
+      fs.mkdirSync(path.join(tmp, 'oi'));
+      fs.writeFileSync(
+        path.join(tmp, 'oi', 'config.json'),
+        JSON.stringify({ model: 'cpamp/x', providers: { cpamp: { api: 'openai-responses' } } })
+      );
+      const env = { ...process.env, XDG_CONFIG_HOME: tmp };
+      expect([...loadConfiguredProviders(env)]).toEqual(['cpamp']);
+      expect([...resolveModelProviderFilter(undefined, env)]).toEqual(['cpamp']);
+      expect([...resolveModelProviderFilter('*', env)]).toEqual([]);
+      expect([...resolveModelProviderFilter('openai,anthropic', env)]).toEqual(['openai', 'anthropic']);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the full catalog when oi config declares no providers', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'oi-cfg-'));
+    try {
+      const env = { ...process.env, XDG_CONFIG_HOME: tmp };
+      expect([...resolveModelProviderFilter(undefined, env)]).toEqual([]);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

@@ -20,8 +20,8 @@ import {
   extractCurrentModelId,
   filterModelsByProvider,
   mergeModelConfigOptions,
-  parseModelProviderFilter,
   parseSessionConfigMeta,
+  resolveModelProviderFilter,
 } from './models-config.js';
 import { OiRpcProcess, type OiProcessOptions } from './oi-process.js';
 import {
@@ -125,9 +125,8 @@ export class OiAcpProxy {
 
     this.upstream = new OiRpcProcess(options);
     this.dbPath = resolveOiDbPath(options.oiArgs, options.env, options.cwd);
-    this.modelProviderFilter = parseModelProviderFilter(
-      (options.env ?? process.env)['OI_MODEL_PROVIDERS']
-    );
+    const env = options.env ?? process.env;
+    this.modelProviderFilter = resolveModelProviderFilter(env['OI_MODEL_PROVIDERS'], env);
     this.subagents = new SubagentBridge((method, event) => this.sendNotification(method, event));
     this.usage = new UsageTracker((method, update) => this.sendNotification(method, update));
     this.activity = new ActivityTracker((method, update) => this.sendNotification(method, update));

@@ -30,6 +30,24 @@ export interface SelectOptionGroup {
 export declare function parseModelProviderFilter(raw: string | undefined): Set<string>;
 /** Keeps only models whose provider (text before the first `/`) is allowlisted. */
 export declare function filterModelsByProvider(models: readonly OiModelInfo[], providers: ReadonlySet<string>): OiModelInfo[];
+/** `$XDG_CONFIG_HOME/oi/config.json`, else `~/.config/oi/config.json`. */
+export declare function oiConfigPath(env?: NodeJS.ProcessEnv): string;
+/**
+ * Providers the user declared in oi's own config file. This is the "models"
+ * config a user edits, so it doubles as the default model-picker scope: a
+ * setup that only defines `cpamp` should not advertise oi's 8000-model
+ * models.dev catalog. Returns an empty set when the file is missing, unreadable
+ * or declares no providers (callers then keep the full catalog).
+ */
+export declare function loadConfiguredProviders(env?: NodeJS.ProcessEnv): Set<string>;
+/**
+ * Resolves the model-picker scope:
+ * - `OI_MODEL_PROVIDERS=*` → the whole oi catalog;
+ * - an explicit list → exactly those providers;
+ * - unset → providers from oi's own `config.json`, or the whole catalog when it
+ *   declares none (backward compatible).
+ */
+export declare function resolveModelProviderFilter(raw: string | undefined, env?: NodeJS.ProcessEnv): Set<string>;
 export declare function mergeModelConfigOptions(rawConfigOptions: unknown, catalogModels: readonly OiModelInfo[]): unknown[];
 export declare function buildModelReasoningEfforts(catalogModels: readonly OiModelInfo[], currentModelId?: string): Record<string, string[]>;
 export declare function extractCurrentModelId(configOptions: unknown): string | undefined;
