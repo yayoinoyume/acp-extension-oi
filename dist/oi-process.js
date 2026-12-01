@@ -26,6 +26,36 @@ function isProcessGroupAlive(pid) {
         return err.code === 'EPERM';
     }
 }
+function findJsonValueEnd(text) {
+    const first = text[0];
+    if (first !== '{' && first !== '[')
+        return text.indexOf('\n') + 1 || -1;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = 0; i < text.length; i += 1) {
+        const c = text[i];
+        if (inString) {
+            if (escaped)
+                escaped = false;
+            else if (c === '\\')
+                escaped = true;
+            else if (c === '"')
+                inString = false;
+            continue;
+        }
+        if (c === '"')
+            inString = true;
+        else if (c === '{' || c === '[')
+            depth += 1;
+        else if (c === '}' || c === ']') {
+            depth -= 1;
+            if (depth === 0)
+                return i + 1;
+        }
+    }
+    return -1;
+}
 export class OiRpcProcess extends EventEmitter {
     child = null;
     childPid;
@@ -95,14 +125,23 @@ export class OiRpcProcess extends EventEmitter {
     }
     onStdoutData(chunk) {
         this.stdoutBuffer += chunk;
-        let newlineIdx = this.stdoutBuffer.indexOf('\n');
-        while (newlineIdx !== -1) {
-            const line = this.stdoutBuffer.slice(0, newlineIdx).trim();
-            this.stdoutBuffer = this.stdoutBuffer.slice(newlineIdx + 1);
-            if (line.length > 0) {
-                this.handleLine(line);
+        // Audit workaround: oi's `_oi/checkpoint/export` reply is pretty-printed
+        // (multi-line JSON), so frames must be scanned by brace depth, not by newline.
+        while (true) {
+            const lead = this.stdoutBuffer.search(/\S/);
+            if (lead === -1) {
+                this.stdoutBuffer = '';
+                return;
             }
-            newlineIdx = this.stdoutBuffer.indexOf('\n');
+            if (lead > 0)
+                this.stdoutBuffer = this.stdoutBuffer.slice(lead);
+            const end = findJsonValueEnd(this.stdoutBuffer);
+            if (end === -1)
+                return;
+            const frame = this.stdoutBuffer.slice(0, end);
+            this.stdoutBuffer = this.stdoutBuffer.slice(end);
+            if (frame.length > 0)
+                this.handleLine(frame);
         }
     }
     handleLine(line) {
