@@ -1,0 +1,1153 @@
+import type { Readable, Writable } from 'node:stream';
+import { LODY_EXTENSION_METHODS } from 'acp-extension-core';
+import { ActivityTracker } from './activity.js';
+import {
+  ADAPTER_NAME,
+  ADAPTER_VERSION,
+  UPSTREAM_CLIENT_CAPABILITIES,
+  buildInitializeResponse,
+  parseClientCapabilities,
+} from './capabilities.js';
+import {
+  findLatestTurnEventId,
+  formatTurnId,
+  parseForkAtTurnId,
+  remapCheckpointForFork,
+} from './fork.js';
+import { buildHistoryReplayUpdates } from './history.js';
+import {
+  buildModelReasoningEfforts,
+  extractCurrentModelId,
+  mergeModelConfigOptions,
+  parseSessionConfigMeta,
+} from './models-config.js';
+import { OiRpcProcess, type OiProcessOptions } from './oi-process.js';
+import {
+  SubagentBridge,
+  extractAllowOptionIds,
+  withSubagentPermissionMeta,
+} from './subagents.js';
+import { TitleTracker } from './titles.js';
+import {
+  JSON_RPC_ERROR_CODES,
+  RpcError,
+  isRecord,
+  type JsonRpcId,
+  type JsonRpcNotification,
+  type JsonRpcRequest,
+  type OiCheckpointDocument,
+  type OiModelInfo,
+  type OiModelsResponse,
+} from './types.js';
+import { UsageTracker } from './usage.js';
+
+export interface OiAcpProxyOptions extends OiProcessOptions {
+  input?: Readable;
+  output?: Writable;
+  onFatal?: (err: Error) => void;
+  onClose?: () => void;
+}
+
+interface ActiveSessionInfo {
+  sessionId: string;
+  currentModelId: string;
+  cwd: string;
+}
+
+interface PendingDownstreamPermission {
+  downstreamId: string;
+  upstreamId: JsonRpcId;
+  rootSessionId: string;
+  isSubagent: boolean;
+  allowOptionIds: Set<string>;
+}
+
+/**
+ * Strict ACP v1 `sessionUpdate` variants accepted by Lody's `zSessionUpdate` schema.
+ * Unknown or v2-only updates (e.g. `session_message`, `compaction_update`) are filtered
+ * so they never trigger downstream ZodErrors.
+ */
+const ALLOWED_PASSTHROUGH_SESSION_UPDATES = new Set([
+  'user_message_chunk',
+  'agent_message_chunk',
+  'agent_thought_chunk',
+  'tool_call',
+  'tool_call_update',
+  'plan',
+  'plan_update',
+  'plan_removed',
+  'available_commands_update',
+  'current_mode_update',
+  'config_option_update',
+  'session_info_update',
+  'usage_update',
+]);
+
+export class OiAcpProxy {
+  private readonly upstream: OiRpcProcess;
+  private readonly input: Readable;
+  private readonly output: Writable;
+  private readonly onFatal?: (err: Error) => void;
+  private readonly onClose?: () => void;
+
+  private readonly subagents: SubagentBridge;
+  private readonly titles = new TitleTracker();
+  private readonly usage: UsageTracker;
+  private readonly activity: ActivityTracker;
+
+  private readonly sessions = new Map<string, ActiveSessionInfo>();
+  private readonly pendingDownstreamRequests = new Map<string, PendingDownstreamPermission>();
+  private readonly upstreamPermIdToDownstreamId = new Map<string, string>();
+  private readonly inflightDownstreamToUpstreamId = new Map<string, string>();
+  private readonly usageSyncInFlight = new Set<string>();
+  private readonly loadReplayTurnMaps = new Map<string, { byKey: Map<string, string>; emitted: Set<string> }>();
+
+  private catalogModels: OiModelInfo[] = [];
+  private nextDownstreamId = 1;
+  private inBuffer = '';
+  private closed = false;
+  private fatalInProgress = false;
+  private initialized = false;
+  private initPromise: Promise<unknown> | null = null;
+  private clientNoticesEnabled = false;
+  private upstreamQueue: Promise<void> = Promise.resolve();
+
+  constructor(options: OiAcpProxyOptions = {}) {
+    this.input = options.input ?? process.stdin;
+    this.output = options.output ?? process.stdout;
+    this.onFatal = options.onFatal;
+    this.onClose = options.onClose;
+
+    this.upstream = new OiRpcProcess(options);
+    this.subagents = new SubagentBridge((method, event) => this.sendNotification(method, event));
+    this.usage = new UsageTracker((method, update) => this.sendNotification(method, update));
+    this.activity = new ActivityTracker((method, update) => this.sendNotification(method, update));
+
+    this.bindUpstream();
+  }
+
+  start(): void {
+    this.upstream.start();
+    this.input.setEncoding('utf8');
+    this.input.on('data', (chunk: string) => this.onDownstreamData(chunk));
+    this.input.on('end', () => {
+      void this.shutdown(false, true);
+    });
+    this.input.on('error', (err) => {
+      this.handleFatal(err);
+    });
+    this.output.on('error', () => {
+      void this.shutdown(false, false);
+    });
+  }
+
+  private enqueueUpstream(task: () => Promise<void>): void {
+    this.upstreamQueue = this.upstreamQueue.then(task).catch((err) => {
+      process.stderr.write(
+        `acp-extension-oi upstream handler error: ${err instanceof Error ? err.message : String(err)}\n`
+      );
+    });
+  }
+
+  private bindUpstream(): void {
+    this.upstream.on('notification', (msg: JsonRpcNotification) => {
+      this.enqueueUpstream(() => this.onUpstreamNotification(msg));
+    });
+    this.upstream.on('request', (req: JsonRpcRequest) => {
+      this.enqueueUpstream(() => this.onUpstreamRequest(req));
+    });
+    this.upstream.on('fatal', (err: Error) => {
+      this.handleFatal(err);
+    });
+    this.upstream.on('unexpectedExit', (info: { message: string }) => {
+      this.handleFatal(new Error(info.message));
+    });
+  }
+
+  private handleFatal(err: Error): void {
+    if (this.fatalInProgress || this.closed) return;
+    this.fatalInProgress = true;
+    // Emit subagent disconnect snapshots BEFORE setting `this.closed = true` so writeDownstream delivers them
+    void this.subagents
+      .disconnectAll()
+      .catch(() => undefined)
+      .finally(() => {
+        this.closed = true;
+        void this.upstream.close(false).finally(() => {
+          if (this.onFatal) {
+            this.onFatal(err);
+          } else {
+            process.stderr.write(`acp-extension-oi fatal: ${err.message}\n`);
+            process.exit(1);
+          }
+        });
+      });
+  }
+
+  forceKillUpstream(): void {
+    this.closed = true;
+    this.upstream.forceKill();
+  }
+
+  async shutdown(forceImmediately = false, invokeOnClose = false): Promise<void> {
+    if (forceImmediately) {
+      this.forceKillUpstream();
+      return;
+    }
+    if (this.closed) return;
+    this.closed = true;
+    await this.upstream.close(false);
+    if (invokeOnClose) {
+      this.onClose?.();
+    }
+  }
+
+  private writeDownstream(payload: object): void {
+    if (this.closed || !this.output.writable) return;
+    this.output.write(`${JSON.stringify(payload)}\n`);
+  }
+
+  private sendNotification(method: string, params?: unknown): void {
+    this.writeDownstream(
+      params !== undefined ? { jsonrpc: '2.0', method, params } : { jsonrpc: '2.0', method }
+    );
+  }
+
+  private sendResult(id: JsonRpcId, result: unknown): void {
+    this.writeDownstream({ jsonrpc: '2.0', id, result });
+  }
+
+  private sendError(id: JsonRpcId | null, code: number, message: string, data?: unknown): void {
+    this.writeDownstream({
+      jsonrpc: '2.0',
+      id,
+      error: data !== undefined ? { code, message, data } : { code, message },
+    });
+  }
+
+  private onDownstreamData(chunk: string): void {
+    this.inBuffer += chunk;
+    let idx = this.inBuffer.indexOf('\n');
+    while (idx !== -1) {
+      const line = this.inBuffer.slice(0, idx).trim();
+      this.inBuffer = this.inBuffer.slice(idx + 1);
+      if (line.length > 0) {
+        void this.onDownstreamLine(line);
+      }
+      idx = this.inBuffer.indexOf('\n');
+    }
+  }
+
+  private async onDownstreamLine(line: string): Promise<void> {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      this.sendError(null, JSON_RPC_ERROR_CODES.PARSE_ERROR, 'parse error');
+      return;
+    }
+
+    if (!isRecord(parsed) || parsed['jsonrpc'] !== '2.0') {
+      this.sendError(null, JSON_RPC_ERROR_CODES.INVALID_REQUEST, 'invalid JSON-RPC 2.0 message');
+      return;
+    }
+
+    const method = typeof parsed['method'] === 'string' ? parsed['method'] : '';
+    const hasId = parsed['id'] !== undefined && parsed['id'] !== null;
+    const id = hasId ? (parsed['id'] as JsonRpcId) : null;
+
+    if (!method) {
+      if (id !== null) {
+        this.onDownstreamResponse(id, parsed);
+      }
+      return;
+    }
+
+    const params = parsed['params'] ?? {};
+
+    if (id === null) {
+      try {
+        await this.handleDownstreamNotification(method, params);
+      } catch (err) {
+        process.stderr.write(
+          `acp-extension-oi notification error (${method}): ${(err as Error).message}\n`
+        );
+      }
+      return;
+    }
+
+    try {
+      const result = await this.handleDownstreamRequest(id, method, params);
+      this.sendResult(id, result);
+    } catch (err) {
+      if (err instanceof RpcError) {
+        this.sendError(id, err.code, err.message, err.data);
+      } else {
+        this.sendError(
+          id,
+          JSON_RPC_ERROR_CODES.INTERNAL_ERROR,
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    }
+  }
+
+  private finishSubagentPermissionMirror(upstreamId: JsonRpcId, status: 'completed' | 'failed'): void {
+    const rewritten = this.subagents.consumePendingPermission(upstreamId);
+    if (!rewritten) return;
+    this.sendNotification('session/update', {
+      sessionId: rewritten.rootSessionId,
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: rewritten.rewrittenToolCallId,
+        status,
+        _meta: withSubagentPermissionMeta(undefined, rewritten.runId, rewritten.origToolCallId),
+      },
+    });
+  }
+
+  private onDownstreamResponse(downstreamId: JsonRpcId, msg: Record<string, unknown>): void {
+    const key = String(downstreamId);
+    const pending = this.pendingDownstreamRequests.get(key);
+    if (!pending) return;
+    this.pendingDownstreamRequests.delete(key);
+    this.upstreamPermIdToDownstreamId.delete(String(pending.upstreamId));
+
+    this.activity.decrementPermission(pending.rootSessionId);
+
+    if (pending.isSubagent) {
+      const resultObj = isRecord(msg['result']) ? msg['result'] : null;
+      const outcome = resultObj && isRecord(resultObj['outcome']) ? resultObj['outcome'] : null;
+      const selectedOptionId =
+        outcome?.['outcome'] === 'selected' && typeof outcome['optionId'] === 'string'
+          ? outcome['optionId']
+          : '';
+      const allowed = selectedOptionId.length > 0 && pending.allowOptionIds.has(selectedOptionId);
+      this.finishSubagentPermissionMirror(pending.upstreamId, allowed ? 'completed' : 'failed');
+    }
+
+    if ('error' in msg && isRecord(msg['error'])) {
+      const code =
+        typeof msg['error']['code'] === 'number'
+          ? msg['error']['code']
+          : JSON_RPC_ERROR_CODES.INTERNAL_ERROR;
+      const message =
+        typeof msg['error']['message'] === 'string' ? msg['error']['message'] : 'client error';
+      this.upstream.replyError(pending.upstreamId, code, message, msg['error']['data']);
+    } else {
+      this.upstream.replyResult(pending.upstreamId, msg['result']);
+    }
+  }
+
+  private async handleDownstreamNotification(method: string, params: unknown): Promise<void> {
+    if (method === 'session/cancel') {
+      this.upstream.notify(method, params);
+      return;
+    }
+    if (method === '$/cancel_request' && isRecord(params) && params['requestId'] !== undefined) {
+      const downstreamReqKey = String(params['requestId']);
+      const upstreamCallId = this.inflightDownstreamToUpstreamId.get(downstreamReqKey);
+      this.upstream.notify('$/cancel_request', {
+        ...params,
+        requestId: upstreamCallId ?? params['requestId'],
+      });
+    }
+  }
+
+  private async callUpstreamTracked<T = unknown>(
+    downstreamId: JsonRpcId,
+    method: string,
+    params?: unknown
+  ): Promise<T> {
+    const upstreamId = this.upstream.allocateCallId();
+    const key = String(downstreamId);
+    this.inflightDownstreamToUpstreamId.set(key, upstreamId);
+    try {
+      return await this.upstream.call<T>(method, params, upstreamId);
+    } finally {
+      this.inflightDownstreamToUpstreamId.delete(key);
+    }
+  }
+
+  private async handleDownstreamRequest(
+    downstreamId: JsonRpcId,
+    method: string,
+    params: unknown
+  ): Promise<unknown> {
+    if (method === 'initialize') {
+      if (this.initialized || this.initPromise) {
+        throw new RpcError(
+          JSON_RPC_ERROR_CODES.INVALID_REQUEST,
+          'initialize must only be called once'
+        );
+      }
+      this.initPromise = this.handleInitialize(params);
+      try {
+        return await this.initPromise;
+      } finally {
+        this.initPromise = null;
+      }
+    }
+
+    // Wait if `initialize` was pipelined in the same chunk
+    if (this.initPromise) {
+      await this.initPromise.catch(() => undefined);
+    }
+    if (!this.initialized) {
+      throw new RpcError(JSON_RPC_ERROR_CODES.INVALID_REQUEST, 'initialize first');
+    }
+
+    switch (method) {
+      case 'authenticate':
+        return this.callUpstreamTracked(downstreamId, 'authenticate', params);
+      case 'session/new':
+        return this.handleSessionNew(downstreamId, params);
+      case 'session/load':
+        return this.handleSessionLoad(downstreamId, params);
+      case 'session/resume':
+        return this.handleSessionResume(downstreamId, params);
+      case 'session/fork':
+        return this.handleSessionFork(params);
+      case 'session/list':
+        return this.callUpstreamTracked(downstreamId, 'session/list', params);
+      case 'session/close':
+        return this.handleSessionClose(params);
+      case 'session/prompt':
+        return this.handleSessionPrompt(downstreamId, params);
+      case 'session/set_config_option':
+        return this.handleSetConfigOption(params);
+      case 'session/set_mode':
+        return this.callUpstreamTracked(downstreamId, 'session/set_mode', params);
+      case LODY_EXTENSION_METHODS.sessionHistoryRead:
+        return this.handleSessionHistoryRead(params);
+      case LODY_EXTENSION_METHODS.subagentsList:
+        return this.handleSubagentsList(params);
+      case LODY_EXTENSION_METHODS.subagentsCancel:
+        return this.handleSubagentsCancel(params);
+      default:
+        if (method.startsWith('_oi/')) {
+          return this.callUpstreamTracked(downstreamId, method, params);
+        }
+        throw new RpcError(JSON_RPC_ERROR_CODES.METHOD_NOT_FOUND, `method not found: ${method}`);
+    }
+  }
+
+  private async handleInitialize(params: unknown): Promise<unknown> {
+    if (!isRecord(params) || typeof params['protocolVersion'] !== 'number' || !Number.isInteger(params['protocolVersion'])) {
+      throw new RpcError(
+        JSON_RPC_ERROR_CODES.INVALID_PARAMS,
+        'protocolVersion must be an integer in 0..65535'
+      );
+    }
+    const pv = params['protocolVersion'];
+    if (pv < 0 || pv > 65535) {
+      throw new RpcError(
+        JSON_RPC_ERROR_CODES.INVALID_PARAMS,
+        'protocolVersion must be an integer in 0..65535'
+      );
+    }
+    if (pv < 1) {
+      throw new RpcError(JSON_RPC_ERROR_CODES.UNSUPPORTED_VERSION, 'Unsupported protocol version', {
+        requested: pv,
+        supported: [1],
+      });
+    }
+
+    const negotiated = parseClientCapabilities(params);
+    this.subagents.setSubagentEventsEnabled(negotiated.subagentEvents);
+    this.clientNoticesEnabled = negotiated.notices;
+
+    const upstreamResult = await this.upstream.call('initialize', {
+      protocolVersion: 1,
+      clientCapabilities: UPSTREAM_CLIENT_CAPABILITIES,
+      clientInfo: { name: ADAPTER_NAME, version: ADAPTER_VERSION },
+    });
+
+    this.initialized = true;
+    await this.refreshModelCatalog();
+
+    return buildInitializeResponse(upstreamResult);
+  }
+
+  private async refreshModelCatalog(): Promise<void> {
+    try {
+      const res = await this.upstream.call<OiModelsResponse>('_oi/models', {});
+      if (res && Array.isArray(res.models)) {
+        this.catalogModels = res.models;
+      }
+    } catch {
+      // Non-fatal fallback
+    }
+  }
+
+  private enrichSessionResponse(raw: Record<string, unknown>): Record<string, unknown> {
+    const mergedConfigOptions = mergeModelConfigOptions(raw['configOptions'], this.catalogModels);
+    const currentModelId = extractCurrentModelId(mergedConfigOptions);
+    const modelReasoningEfforts = buildModelReasoningEfforts(this.catalogModels, currentModelId);
+
+    const existingMeta = isRecord(raw['_meta']) ? raw['_meta'] : {};
+    const existingLody = isRecord(existingMeta['lody']) ? existingMeta['lody'] : {};
+
+    return {
+      ...raw,
+      configOptions: mergedConfigOptions,
+      ...(Object.keys(modelReasoningEfforts).length > 0
+        ? {
+            _meta: {
+              ...existingMeta,
+              lody: {
+                ...existingLody,
+                modelReasoningEfforts,
+              },
+            },
+          }
+        : {}),
+    };
+  }
+
+  private async applyStartupSessionConfig(
+    sessionId: string,
+    params: unknown,
+    baseResponse: Record<string, unknown>
+  ): Promise<Record<string, unknown>> {
+    const cfg = parseSessionConfigMeta(params);
+    if (!cfg) return baseResponse;
+
+    let latestConfigOptions = baseResponse['configOptions'];
+    let latestModes = baseResponse['modes'];
+
+    const applyOption = async (configId: string, value: string) => {
+      const res = (await this.upstream.call('session/set_config_option', {
+        sessionId,
+        configId,
+        value,
+      })) as Record<string, unknown>;
+      if (res && 'configOptions' in res) {
+        latestConfigOptions = res['configOptions'];
+      }
+      if (configId === 'mode' && isRecord(latestModes)) {
+        latestModes = { ...latestModes, currentModeId: value };
+      }
+    };
+
+    if (cfg.model !== undefined) await applyOption('model', cfg.model);
+    if (cfg.mode !== undefined) await applyOption('mode', cfg.mode);
+    if (cfg.effort !== undefined) await applyOption('effort', cfg.effort);
+    if (cfg.fast !== undefined) await applyOption('fast', cfg.fast);
+
+    return {
+      ...baseResponse,
+      configOptions: latestConfigOptions,
+      ...(latestModes !== undefined ? { modes: latestModes } : {}),
+    };
+  }
+
+  private stripMetaForUpstream(params: unknown): Record<string, unknown> {
+    if (!isRecord(params)) return {};
+    const copy = { ...params };
+    delete copy['_meta'];
+    return copy;
+  }
+
+  private async handleSessionNew(downstreamId: JsonRpcId, params: unknown): Promise<unknown> {
+    parseSessionConfigMeta(params);
+
+    const raw = (await this.callUpstreamTracked(
+      downstreamId,
+      'session/new',
+      this.stripMetaForUpstream(params)
+    )) as Record<string, unknown>;
+    const sessionId = typeof raw['sessionId'] === 'string' ? raw['sessionId'] : '';
+    const cwd = isRecord(params) && typeof params['cwd'] === 'string' ? params['cwd'] : '';
+
+    let configured: Record<string, unknown>;
+    try {
+      configured = await this.applyStartupSessionConfig(sessionId, params, raw);
+    } catch (err) {
+      if (sessionId) {
+        await this.upstream.call('session/close', { sessionId }).catch(() => undefined);
+      }
+      throw err;
+    }
+
+    const enriched = this.enrichSessionResponse(configured);
+    const currentModelId = extractCurrentModelId(enriched['configOptions']) ?? '';
+    if (sessionId) {
+      this.sessions.set(sessionId, { sessionId, currentModelId, cwd });
+    }
+    return enriched;
+  }
+
+  private buildLoadReplayTurnMap(doc: OiCheckpointDocument): { byKey: Map<string, string>; emitted: Set<string> } {
+    const byKey = new Map<string, string>();
+    for (const ev of doc.events ?? []) {
+      if (ev.kind !== 'assistant' || !isRecord(ev.payload)) continue;
+      const mid =
+        typeof ev.payload['message_id'] === 'string' && ev.payload['message_id']
+          ? ev.payload['message_id']
+          : ev.id;
+      byKey.set(`msg:${mid}`, ev.id);
+      const content = Array.isArray(ev.payload['content']) ? ev.payload['content'] : [];
+      for (const blk of content) {
+        if (isRecord(blk) && blk['type'] === 'tool_use' && typeof blk['id'] === 'string') {
+          byKey.set(`tool:${blk['id']}`, ev.id);
+        }
+      }
+    }
+    return { byKey, emitted: new Set() };
+  }
+
+  private attachLoadReplayTurnId(sessionId: string, update: Record<string, unknown>): Record<string, unknown> {
+    const map = this.loadReplayTurnMaps.get(sessionId);
+    if (!map) return update;
+    const kind = update['sessionUpdate'];
+    let key: string | undefined;
+    if (kind === 'agent_message_chunk' && typeof update['messageId'] === 'string') {
+      key = `msg:${update['messageId']}`;
+    } else if (kind === 'tool_call' && typeof update['toolCallId'] === 'string') {
+      key = `tool:${update['toolCallId']}`;
+    }
+    if (!key) return update;
+    const eventId = map.byKey.get(key);
+    if (!eventId || map.emitted.has(eventId)) return update;
+    map.emitted.add(eventId);
+    const existingMeta = isRecord(update['_meta']) ? update['_meta'] : {};
+    const existingLody = isRecord(existingMeta['lody']) ? existingMeta['lody'] : {};
+    return {
+      ...update,
+      _meta: {
+        ...existingMeta,
+        lody: {
+          ...existingLody,
+          turnId: formatTurnId(eventId),
+        },
+      },
+    };
+  }
+
+  private async handleSessionLoad(downstreamId: JsonRpcId, params: unknown): Promise<unknown> {
+    parseSessionConfigMeta(params);
+    const sessionId =
+      isRecord(params) && typeof params['sessionId'] === 'string' ? params['sessionId'] : '';
+    const cwd = isRecord(params) && typeof params['cwd'] === 'string' ? params['cwd'] : '';
+
+    let preDoc: OiCheckpointDocument | undefined;
+    if (sessionId) {
+      try {
+        preDoc = await this.exportCheckpoint(sessionId);
+        this.loadReplayTurnMaps.set(sessionId, this.buildLoadReplayTurnMap(preDoc));
+      } catch {
+        // Proceed with upstream session/load (which will return -32002 if unknown)
+      }
+    }
+
+    let raw: Record<string, unknown>;
+    try {
+      raw = (await this.callUpstreamTracked(
+        downstreamId,
+        'session/load',
+        this.stripMetaForUpstream(params)
+      )) as Record<string, unknown>;
+      // Drain queued replay notifications before clearing the replay map
+      await this.upstreamQueue;
+    } finally {
+      if (sessionId) this.loadReplayTurnMaps.delete(sessionId);
+    }
+
+    const configured = await this.applyStartupSessionConfig(sessionId, params, raw);
+    const enriched = this.enrichSessionResponse(configured);
+    const currentModelId = extractCurrentModelId(enriched['configOptions']) ?? '';
+
+    if (sessionId) {
+      this.sessions.set(sessionId, { sessionId, currentModelId, cwd });
+      if (preDoc) {
+        this.usage.seedBaselineFromCheckpoint(sessionId, preDoc);
+        if (preDoc.session.title) {
+          this.titles.markExistingTitle(sessionId, preDoc.session.title);
+        }
+      } else {
+        await this.seedRestoredSessionState(sessionId, false);
+      }
+    }
+    return enriched;
+  }
+
+  private async handleSessionResume(downstreamId: JsonRpcId, params: unknown): Promise<unknown> {
+    parseSessionConfigMeta(params);
+    const sessionId =
+      isRecord(params) && typeof params['sessionId'] === 'string' ? params['sessionId'] : '';
+    const cwd = isRecord(params) && typeof params['cwd'] === 'string' ? params['cwd'] : '';
+
+    const raw = (await this.callUpstreamTracked(
+      downstreamId,
+      'session/resume',
+      this.stripMetaForUpstream(params)
+    )) as Record<string, unknown>;
+
+    const configured = await this.applyStartupSessionConfig(sessionId, params, raw);
+    const enriched = this.enrichSessionResponse(configured);
+    const currentModelId = extractCurrentModelId(enriched['configOptions']) ?? '';
+
+    if (sessionId) {
+      this.sessions.set(sessionId, { sessionId, currentModelId, cwd });
+      await this.seedRestoredSessionState(sessionId, false);
+    }
+    return enriched;
+  }
+
+  private async handleSessionFork(params: unknown): Promise<unknown> {
+    parseSessionConfigMeta(params);
+    const targetEventId = parseForkAtTurnId(params);
+
+    if (!isRecord(params)) {
+      throw new RpcError(JSON_RPC_ERROR_CODES.INVALID_PARAMS, 'params object is required');
+    }
+    const sourceSessionId = typeof params['sessionId'] === 'string' ? params['sessionId'] : '';
+    const cwd = typeof params['cwd'] === 'string' ? params['cwd'] : '';
+    if (!sourceSessionId) {
+      throw new RpcError(JSON_RPC_ERROR_CODES.INVALID_PARAMS, 'sessionId is required');
+    }
+    if (!cwd) {
+      throw new RpcError(JSON_RPC_ERROR_CODES.INVALID_PARAMS, 'cwd is required');
+    }
+
+    const exported = await this.exportCheckpoint(sourceSessionId);
+    const { document, forkedSessionId } = remapCheckpointForFork(exported, {
+      targetEventId,
+      cwd,
+    });
+
+    await this.upstream.call('_oi/checkpoint/import', {
+      checkpoint: document,
+      cwd,
+    });
+
+    try {
+      const resumeParams: Record<string, unknown> = {
+        sessionId: forkedSessionId,
+        cwd,
+        ...(params['mcpServers'] !== undefined ? { mcpServers: params['mcpServers'] } : {}),
+      };
+      const raw = (await this.upstream.call('session/resume', resumeParams)) as Record<
+        string,
+        unknown
+      >;
+      const configured = await this.applyStartupSessionConfig(forkedSessionId, params, raw);
+      const enriched = this.enrichSessionResponse({ ...configured, sessionId: forkedSessionId });
+      const currentModelId = extractCurrentModelId(enriched['configOptions']) ?? '';
+      this.sessions.set(forkedSessionId, { sessionId: forkedSessionId, currentModelId, cwd });
+      this.usage.seedBaselineFromCheckpoint(forkedSessionId, document);
+      if (document.session.title) {
+        this.titles.markExistingTitle(forkedSessionId, document.session.title);
+      }
+      return enriched;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new RpcError(
+        err instanceof RpcError ? err.code : JSON_RPC_ERROR_CODES.INTERNAL_ERROR,
+        `Failed to attach forked session "${forkedSessionId}": ${msg}`,
+        { forkedSessionId }
+      );
+    }
+  }
+
+  private async handleSessionClose(params: unknown): Promise<unknown> {
+    const sessionId =
+      isRecord(params) && typeof params['sessionId'] === 'string' ? params['sessionId'] : '';
+    const res = await this.upstream.call('session/close', params);
+    if (sessionId) {
+      this.sessions.delete(sessionId);
+      this.subagents.clearSession(sessionId);
+      this.titles.delete(sessionId);
+      this.usage.delete(sessionId);
+      this.activity.delete(sessionId);
+      for (const [downId, pending] of this.pendingDownstreamRequests.entries()) {
+        if (pending.rootSessionId === sessionId) {
+          this.pendingDownstreamRequests.delete(downId);
+          this.upstreamPermIdToDownstreamId.delete(String(pending.upstreamId));
+        }
+      }
+    }
+    return res;
+  }
+
+  private extractPromptText(params: unknown): string {
+    if (!isRecord(params) || !Array.isArray(params['prompt'])) return '';
+    const parts: string[] = [];
+    for (const blk of params['prompt']) {
+      if (isRecord(blk) && blk['type'] === 'text' && typeof blk['text'] === 'string') {
+        parts.push(blk['text']);
+      }
+    }
+    return parts.join('\n\n');
+  }
+
+  private async handleSessionPrompt(downstreamId: JsonRpcId, params: unknown): Promise<unknown> {
+    const sessionId =
+      isRecord(params) && typeof params['sessionId'] === 'string' ? params['sessionId'] : '';
+    if (sessionId) {
+      const text = this.extractPromptText(params);
+      if (text) this.titles.recordFirstPrompt(sessionId, text);
+      this.activity.beginPrompt(sessionId);
+    }
+
+    try {
+      return await this.callUpstreamTracked(
+        downstreamId,
+        'session/prompt',
+        this.stripMetaForUpstream(params)
+      );
+    } finally {
+      if (sessionId) {
+        // Sync usage & turnId even if a multi-step turn failed midway
+        await this.syncPostTurnMetadata(sessionId);
+        this.activity.endPrompt(sessionId);
+      }
+    }
+  }
+
+  private async handleSetConfigOption(params: unknown): Promise<unknown> {
+    const raw = (await this.upstream.call('session/set_config_option', params)) as Record<
+      string,
+      unknown
+    >;
+    const merged = mergeModelConfigOptions(raw['configOptions'], this.catalogModels);
+    const sessionId =
+      isRecord(params) && typeof params['sessionId'] === 'string' ? params['sessionId'] : '';
+    const currentModelId = extractCurrentModelId(merged);
+    if (sessionId && currentModelId) {
+      const sess = this.sessions.get(sessionId);
+      if (sess) sess.currentModelId = currentModelId;
+    }
+    return { ...raw, configOptions: merged };
+  }
+
+  private async handleSessionHistoryRead(params: unknown): Promise<Record<string, never>> {
+    const sessionId =
+      isRecord(params) && typeof params['sessionId'] === 'string' ? params['sessionId'] : '';
+    if (!sessionId) {
+      throw new RpcError(JSON_RPC_ERROR_CODES.INVALID_PARAMS, 'sessionId is required');
+    }
+
+    let doc: OiCheckpointDocument;
+    try {
+      doc = await this.exportCheckpoint(sessionId);
+    } catch (err) {
+      if (err instanceof RpcError && err.code === JSON_RPC_ERROR_CODES.INVALID_PARAMS) {
+        throw new RpcError(
+          JSON_RPC_ERROR_CODES.RESOURCE_NOT_FOUND,
+          `Unknown session: ${sessionId}`,
+          { sessionId }
+        );
+      }
+      throw err;
+    }
+
+    const updates = buildHistoryReplayUpdates(doc);
+    for (const update of updates) {
+      this.sendNotification('session/update', { sessionId, update });
+    }
+    return {};
+  }
+
+  private handleSubagentsList(params: unknown): { tasks: unknown[] } {
+    const sessionId =
+      isRecord(params) && typeof params['sessionId'] === 'string' ? params['sessionId'] : '';
+    if (!sessionId || !this.sessions.has(sessionId)) {
+      throw new RpcError(
+        JSON_RPC_ERROR_CODES.RESOURCE_NOT_FOUND,
+        `Unknown or inactive session: ${sessionId}`
+      );
+    }
+    const activeOnly = isRecord(params) && params['activeOnly'] === true;
+    return { tasks: this.subagents.listTasks(sessionId, activeOnly) };
+  }
+
+  private handleSubagentsCancel(params: unknown): Record<string, never> {
+    const sessionId =
+      isRecord(params) && typeof params['sessionId'] === 'string' ? params['sessionId'] : '';
+    const taskId = isRecord(params) && typeof params['taskId'] === 'string' ? params['taskId'] : '';
+    if (!sessionId || !this.sessions.has(sessionId)) {
+      throw new RpcError(
+        JSON_RPC_ERROR_CODES.RESOURCE_NOT_FOUND,
+        `Unknown or inactive session: ${sessionId}`
+      );
+    }
+    const childSessionId = this.subagents.getChildSessionIdByRunId(sessionId, taskId);
+    if (!childSessionId) {
+      throw new RpcError(
+        JSON_RPC_ERROR_CODES.RESOURCE_NOT_FOUND,
+        `Unknown subagent taskId "${taskId}" for session "${sessionId}"`
+      );
+    }
+    this.upstream.notify('session/cancel', { sessionId: childSessionId });
+    return {};
+  }
+
+  private async exportCheckpoint(sessionId: string): Promise<OiCheckpointDocument> {
+    return this.upstream.call<OiCheckpointDocument>('_oi/checkpoint/export', { sessionId });
+  }
+
+  private async seedRestoredSessionState(
+    sessionId: string,
+    emitLoadedTurnId: boolean
+  ): Promise<void> {
+    try {
+      const doc = await this.exportCheckpoint(sessionId);
+      this.usage.seedBaselineFromCheckpoint(sessionId, doc);
+      if (doc.session.title) {
+        this.titles.markExistingTitle(sessionId, doc.session.title);
+      }
+      if (emitLoadedTurnId) {
+        const latestEventId = findLatestTurnEventId(doc);
+        if (latestEventId) {
+          this.sendNotification('session/update', {
+            sessionId,
+            update: {
+              sessionUpdate: 'session_info_update',
+              _meta: { lody: { turnId: formatTurnId(latestEventId) } },
+            },
+          });
+        }
+      }
+    } catch {
+      // Best-effort restore metadata seeding
+    }
+  }
+
+  private async syncPostTurnMetadata(sessionId: string): Promise<void> {
+    if (this.usageSyncInFlight.has(sessionId)) return;
+    this.usageSyncInFlight.add(sessionId);
+    try {
+      const doc = await this.exportCheckpoint(sessionId);
+      const fallbackModel = this.sessions.get(sessionId)?.currentModelId ?? '';
+      this.usage.syncFromCheckpoint(sessionId, doc, fallbackModel);
+
+      const latestEventId = findLatestTurnEventId(doc);
+      if (latestEventId) {
+        this.sendNotification('session/update', {
+          sessionId,
+          update: {
+            sessionUpdate: 'session_info_update',
+            _meta: { lody: { turnId: formatTurnId(latestEventId) } },
+          },
+        });
+      }
+    } catch {
+      // Never fail a settled turn due to optional telemetry sync
+    } finally {
+      this.usageSyncInFlight.delete(sessionId);
+    }
+  }
+
+  private handleUpstreamCancelRequest(params: unknown): void {
+    if (!isRecord(params) || params['requestId'] === undefined) {
+      this.sendNotification('$/cancel_request', params);
+      return;
+    }
+
+    const upstreamKey = String(params['requestId']);
+    const downstreamId = this.upstreamPermIdToDownstreamId.get(upstreamKey);
+    if (!downstreamId) {
+      this.sendNotification('$/cancel_request', params);
+      return;
+    }
+
+    this.upstreamPermIdToDownstreamId.delete(upstreamKey);
+    const pending = this.pendingDownstreamRequests.get(downstreamId);
+    if (pending) {
+      this.pendingDownstreamRequests.delete(downstreamId);
+      this.activity.decrementPermission(pending.rootSessionId);
+      if (pending.isSubagent) {
+        this.finishSubagentPermissionMirror(pending.upstreamId, 'failed');
+      }
+    }
+
+    this.sendNotification('$/cancel_request', {
+      ...params,
+      requestId: downstreamId,
+    });
+  }
+
+  private async onUpstreamNotification(msg: JsonRpcNotification): Promise<void> {
+    if (msg.method === '$/cancel_request') {
+      this.handleUpstreamCancelRequest(msg.params);
+      return;
+    }
+
+    if (msg.method !== 'session/update' || !isRecord(msg.params)) {
+      return;
+    }
+
+    const sessionId = typeof msg.params['sessionId'] === 'string' ? msg.params['sessionId'] : '';
+    const update = isRecord(msg.params['update']) ? msg.params['update'] : null;
+    if (!sessionId || !update) return;
+
+    const kind = typeof update['sessionUpdate'] === 'string' ? update['sessionUpdate'] : '';
+
+    // 1. Subagent lifecycle announcement on parent session
+    if (kind === 'subagent_update') {
+      const res = await this.subagents.handleSubagentUpdate(sessionId, update);
+      if (res) {
+        this.activity.setSubagentRunning(res.rootSessionId, res.childSessionId, res.running);
+      }
+      return;
+    }
+
+    // 2. Updates belonging to a child subagent session -> route through LodySubagentEmitter
+    if (this.subagents.isChildSession(sessionId)) {
+      await this.subagents.handleChildUpdate(sessionId, update);
+      return;
+    }
+
+    // 3. Session title classification (`fallback` vs `generated`)
+    if (kind === 'session_info_update' && typeof update['title'] === 'string') {
+      const classified = this.titles.classifyTitle(sessionId, update['title']);
+      if (!classified) {
+        // Strip empty title without dropping other fields such as `_meta` or `updatedAt`
+        const rest = { ...update };
+        delete rest['title'];
+        if (Object.keys(rest).length > 1) {
+          this.sendNotification('session/update', { sessionId, update: rest });
+        }
+        return;
+      }
+      const existingMeta = isRecord(update['_meta']) ? update['_meta'] : {};
+      const existingLody = isRecord(existingMeta['lody']) ? existingMeta['lody'] : {};
+      this.sendNotification('session/update', {
+        sessionId,
+        update: {
+          ...update,
+          title: classified.title,
+          _meta: {
+            ...existingMeta,
+            lody: {
+              ...existingLody,
+              titleSource: classified.titleSource,
+            },
+          },
+        },
+      });
+      return;
+    }
+
+    // 4. Notice translation (preserve 'warning' as well as 'error' and 'info')
+    if (kind === 'notice') {
+      const severity =
+        update['severity'] === 'error'
+          ? 'error'
+          : update['severity'] === 'warning'
+            ? 'warning'
+            : 'info';
+      const title = typeof update['title'] === 'string' ? update['title'] : '';
+      if (!title) return;
+      const existingMeta = isRecord(update['_meta']) ? update['_meta'] : {};
+      const existingLody = isRecord(existingMeta['lody']) ? existingMeta['lody'] : {};
+      const noticeMeta = {
+        ...existingMeta,
+        lody: {
+          ...existingLody,
+          notice: { level: severity, message: title, source: 'oi' },
+        },
+      };
+      this.sendNotification('session/update', {
+        sessionId,
+        update: this.clientNoticesEnabled
+          ? { ...update, _meta: noticeMeta }
+          : { sessionUpdate: 'session_info_update', _meta: noticeMeta },
+      });
+      return;
+    }
+
+    // 5. Config option updates -> keep full multi-provider model list intact
+    if (kind === 'config_option_update' && Array.isArray(update['configOptions'])) {
+      this.sendNotification('session/update', {
+        sessionId,
+        update: {
+          ...update,
+          configOptions: mergeModelConfigOptions(update['configOptions'], this.catalogModels),
+        },
+      });
+      return;
+    }
+
+    // 6. Parent `tool_call` / `tool_call_update`: link child session and strip non-v1 `{type: "session"}`
+    if (kind === 'tool_call' || kind === 'tool_call_update') {
+      const sanitized = await this.subagents.linkParentToolCallAndSanitize(update);
+      const tagged = this.attachLoadReplayTurnId(sessionId, sanitized);
+      this.sendNotification('session/update', { sessionId, update: tagged });
+      return;
+    }
+
+    // 7. Standard `usage_update`: pass through AND trigger background usage sync (covers background-subagent root turns)
+    if (kind === 'usage_update') {
+      this.sendNotification('session/update', msg.params);
+      if (this.sessions.has(sessionId)) {
+        void this.syncPostTurnMetadata(sessionId);
+      }
+      return;
+    }
+
+    // 8. Strict allowlist passthrough (prevents unsupported v2/draft updates from crashing Lody's Zod parser)
+    if (ALLOWED_PASSTHROUGH_SESSION_UPDATES.has(kind)) {
+      const tagged = this.attachLoadReplayTurnId(sessionId, update);
+      this.sendNotification('session/update', { sessionId, update: tagged });
+    }
+  }
+
+  private async onUpstreamRequest(req: JsonRpcRequest): Promise<void> {
+    if (req.method === 'session/request_permission' && isRecord(req.params)) {
+      const sessionId = typeof req.params['sessionId'] === 'string' ? req.params['sessionId'] : '';
+      const downstreamId = `p-${this.nextDownstreamId++}`;
+
+      if (this.subagents.isChildSession(sessionId)) {
+        const rewritten = this.subagents.rewriteChildPermissionRequest(req.id, req.params);
+        if (rewritten) {
+          this.pendingDownstreamRequests.set(downstreamId, {
+            downstreamId,
+            upstreamId: req.id,
+            rootSessionId: rewritten.rootSessionId,
+            isSubagent: true,
+            allowOptionIds: rewritten.allowOptionIds,
+          });
+          this.upstreamPermIdToDownstreamId.set(String(req.id), downstreamId);
+          this.activity.incrementPermission(rewritten.rootSessionId);
+          this.sendNotification('session/update', {
+            sessionId: rewritten.rootSessionId,
+            update: rewritten.pendingToolCallUpdate,
+          });
+          this.writeDownstream({
+            jsonrpc: '2.0',
+            id: downstreamId,
+            method: 'session/request_permission',
+            params: rewritten.rewrittenParams,
+          });
+          return;
+        }
+      }
+
+      this.pendingDownstreamRequests.set(downstreamId, {
+        downstreamId,
+        upstreamId: req.id,
+        rootSessionId: sessionId,
+        isSubagent: false,
+        allowOptionIds: extractAllowOptionIds(req.params['options']),
+      });
+      this.upstreamPermIdToDownstreamId.set(String(req.id), downstreamId);
+      if (sessionId) this.activity.incrementPermission(sessionId);
+      this.writeDownstream({
+        jsonrpc: '2.0',
+        id: downstreamId,
+        method: 'session/request_permission',
+        params: req.params,
+      });
+      return;
+    }
+
+    this.upstream.replyError(
+      req.id,
+      JSON_RPC_ERROR_CODES.METHOD_NOT_FOUND,
+      `Unsupported client method: ${req.method}`
+    );
+  }
+}
