@@ -16,9 +16,10 @@ import {
 } from './fork.js';
 import { buildHistoryReplayUpdates, getTurnEndAssistantEvents } from './history.js';
 import {
-  buildModelReasoningEfforts,
+  buildModelControlMeta,
   extractCurrentModelId,
   filterModelsByProvider,
+  loadOiModelControls,
   mergeModelConfigOptions,
   parseSessionConfigMeta,
   resolveModelProviderFilter,
@@ -115,6 +116,7 @@ export class OiAcpProxy {
   private initPromise: Promise<unknown> | null = null;
   private clientNoticesEnabled = false;
   private readonly modelProviderFilter: Set<string>;
+  private readonly modelControls: ReturnType<typeof loadOiModelControls>;
   private upstreamQueue: Promise<void> = Promise.resolve();
 
   constructor(options: OiAcpProxyOptions = {}) {
@@ -127,6 +129,7 @@ export class OiAcpProxy {
     this.dbPath = resolveOiDbPath(options.oiArgs, options.env, options.cwd);
     const env = options.env ?? process.env;
     this.modelProviderFilter = resolveModelProviderFilter(env['OI_MODEL_PROVIDERS'], env);
+    this.modelControls = loadOiModelControls(env);
     this.subagents = new SubagentBridge((method, event) => this.sendNotification(method, event));
     this.usage = new UsageTracker((method, update) => this.sendNotification(method, update));
     this.activity = new ActivityTracker((method, update) => this.sendNotification(method, update));
@@ -491,14 +494,15 @@ export class OiAcpProxy {
   private enrichSessionResponse(raw: Record<string, unknown>): Record<string, unknown> {
     const mergedConfigOptions = mergeModelConfigOptions(raw['configOptions'], this.catalogModels);
     const currentModelId = extractCurrentModelId(mergedConfigOptions);
-    const modelReasoningEfforts = buildModelReasoningEfforts(this.catalogModels, currentModelId);
+    const controlMeta = buildModelControlMeta(this.catalogModels, this.modelControls, currentModelId);
 
     return {
       ...raw,
       configOptions: mergedConfigOptions,
-      ...(Object.keys(modelReasoningEfforts).length > 0
-        ? { _meta: mergeLodyMeta(raw['_meta'], { modelReasoningEfforts }) }
-        : {}),
+      _meta: mergeLodyMeta(raw['_meta'], {
+        modelReasoningEfforts: controlMeta.modelReasoningEfforts,
+        modelCapabilities: controlMeta.modelCapabilities,
+      }),
     };
   }
 

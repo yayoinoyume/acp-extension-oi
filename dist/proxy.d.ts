@@ -32,6 +32,7 @@ export declare class OiAcpProxy {
     private initPromise;
     private clientNoticesEnabled;
     private readonly modelProviderFilter;
+    private readonly modelControls;
     private upstreamQueue;
     constructor(options?: OiAcpProxyOptions);
     start(): void;

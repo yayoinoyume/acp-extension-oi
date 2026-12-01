@@ -3,7 +3,7 @@ import { ActivityTracker } from './activity.js';
 import { ADAPTER_NAME, ADAPTER_VERSION, UPSTREAM_CLIENT_CAPABILITIES, buildInitializeResponse, parseClientCapabilities, } from './capabilities.js';
 import { findLatestTurnEventId, formatTurnId, parseForkAtTurnId, remapCheckpointForFork, } from './fork.js';
 import { buildHistoryReplayUpdates, getTurnEndAssistantEvents } from './history.js';
-import { buildModelReasoningEfforts, extractCurrentModelId, filterModelsByProvider, mergeModelConfigOptions, parseSessionConfigMeta, resolveModelProviderFilter, } from './models-config.js';
+import { buildModelControlMeta, extractCurrentModelId, filterModelsByProvider, loadOiModelControls, mergeModelConfigOptions, parseSessionConfigMeta, resolveModelProviderFilter, } from './models-config.js';
 import { OiRpcProcess } from './oi-process.js';
 import { SubagentBridge, extractAllowOptionIds, withSubagentPermissionMeta, } from './subagents.js';
 import { TitleTracker } from './titles.js';
@@ -55,6 +55,7 @@ export class OiAcpProxy {
     initPromise = null;
     clientNoticesEnabled = false;
     modelProviderFilter;
+    modelControls;
     upstreamQueue = Promise.resolve();
     constructor(options = {}) {
         this.input = options.input ?? process.stdin;
@@ -65,6 +66,7 @@ export class OiAcpProxy {
         this.dbPath = resolveOiDbPath(options.oiArgs, options.env, options.cwd);
         const env = options.env ?? process.env;
         this.modelProviderFilter = resolveModelProviderFilter(env['OI_MODEL_PROVIDERS'], env);
+        this.modelControls = loadOiModelControls(env);
         this.subagents = new SubagentBridge((method, event) => this.sendNotification(method, event));
         this.usage = new UsageTracker((method, update) => this.sendNotification(method, update));
         this.activity = new ActivityTracker((method, update) => this.sendNotification(method, update));
@@ -377,13 +379,14 @@ export class OiAcpProxy {
     enrichSessionResponse(raw) {
         const mergedConfigOptions = mergeModelConfigOptions(raw['configOptions'], this.catalogModels);
         const currentModelId = extractCurrentModelId(mergedConfigOptions);
-        const modelReasoningEfforts = buildModelReasoningEfforts(this.catalogModels, currentModelId);
+        const controlMeta = buildModelControlMeta(this.catalogModels, this.modelControls, currentModelId);
         return {
             ...raw,
             configOptions: mergedConfigOptions,
-            ...(Object.keys(modelReasoningEfforts).length > 0
-                ? { _meta: mergeLodyMeta(raw['_meta'], { modelReasoningEfforts }) }
-                : {}),
+            _meta: mergeLodyMeta(raw['_meta'], {
+                modelReasoningEfforts: controlMeta.modelReasoningEfforts,
+                modelCapabilities: controlMeta.modelCapabilities,
+            }),
         };
     }
     async applyStartupSessionConfig(sessionId, params, baseResponse) {

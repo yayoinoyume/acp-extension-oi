@@ -14,7 +14,7 @@ User-installed `oi rpc` (OI_NO_UPDATE=1)
 
 ## Features
 
-- **Full multi-provider model catalog**: Merges `_oi/models` into provider-grouped ACP `configOptions` (overcoming `oi rpc`'s 40-model single-provider cap) and publishes `_meta.lody.modelReasoningEfforts` (`oi` clamps unsupported effort levels per model).
+- **Model catalog and real per-model controls**: Advertises the providers declared in oi's own `~/.config/oi/config.json` (`OI_MODEL_PROVIDERS` overrides it; `*` uses the full models.dev catalog) as provider-grouped ACP `configOptions`, and publishes each model's actual reasoning-effort ladder and Fast availability from oi's catalog/config under `_meta.lody.modelCapabilities` v1 (legacy `modelReasoningEfforts` is kept in sync). Image support and max output stay in oi's model config; context size is reported at runtime through `usage_update`.
 - **Startup session config (`_meta.lody.sessionConfig`)**: Strictly validates and applies `model` (`modelId` > `configOptionValues.model`), `mode`, `effort`, and `fast` before returning session creation/restore responses.
 - **Bilateral subagent streaming (`subagentEvents` v1 + `subagents`)**: Translates `oi`'s `subagent_update` and child session updates into `_lody/subagents/event` via `LodySubagentEmitter` with opaque run IDs, rewrites child `session/request_permission` onto the root session, and serves `_lody/subagents/list` and `_lody/subagents/cancel`.
 - **Automatic session title ownership (`sessionTitle` v1)**: Distinguishes `oi`'s immediate first-line placeholder (`titleSource: "fallback"`) from its background LLM title (`titleSource: "generated"`).

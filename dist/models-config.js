@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -139,6 +140,88 @@ export function resolveModelProviderFilter(raw, env = process.env) {
         return parseModelProviderFilter(trimmed);
     return loadConfiguredProviders(env);
 }
+/** `$XDG_CACHE_HOME/oi/catalog.json`, else `~/.cache/oi/catalog.json`. */
+export function oiCatalogPath(env = process.env) {
+    const xdg = env['XDG_CACHE_HOME']?.trim();
+    if (xdg && xdg.length > 0)
+        return path.join(xdg, 'oi', 'catalog.json');
+    return path.join(os.homedir(), '.cache', 'oi', 'catalog.json');
+}
+function readJsonFile(file) {
+    try {
+        return JSON.parse(readFileSync(file, 'utf8'));
+    }
+    catch {
+        return undefined;
+    }
+}
+/**
+ * Reads oi's own per-model metadata (`efforts`, `reasoning`, `fast`) from the
+ * user config (custom providers) and the models.dev catalog cache. `_oi/models`
+ * only reports id/name/api/context, so this is where the real controls live.
+ */
+export function loadOiModelControls(env = process.env) {
+    const controls = {};
+    const addProviderModels = (providerId, provider) => {
+        if (!isRecord(provider) || !isRecord(provider['models']))
+            return;
+        for (const [modelId, meta] of Object.entries(provider['models'])) {
+            if (!isRecord(meta))
+                continue;
+            const declared = Array.isArray(meta['efforts'])
+                ? meta['efforts'].filter((entry) => typeof entry === 'string' && entry.length > 0)
+                : [];
+            const reasoning = meta['reasoning'] === true || declared.length > 0;
+            const effortValues = declared.length > 0 ? declared : reasoning ? [...OI_EFFORT_LEVELS] : [];
+            controls[`${providerId}/${modelId}`] = {
+                effortValues,
+                fastMode: meta['fast'] !== undefined && meta['fast'] !== null,
+            };
+        }
+    };
+    // The catalog cache first; the user's config then wins on duplicate ids.
+    const catalog = readJsonFile(oiCatalogPath(env));
+    if (isRecord(catalog)) {
+        for (const [providerId, provider] of Object.entries(catalog))
+            addProviderModels(providerId, provider);
+    }
+    const config = readJsonFile(oiConfigPath(env));
+    if (isRecord(config) && isRecord(config['providers'])) {
+        for (const [providerId, provider] of Object.entries(config['providers'])) {
+            addProviderModels(providerId, provider);
+        }
+    }
+    return controls;
+}
+/**
+ * Builds the Lody session-response metadata for every advertised model:
+ * the current `modelCapabilities` v1 declaration plus the legacy
+ * `modelReasoningEfforts` map, both from oi's real per-model controls.
+ */
+export function buildModelControlMeta(models, controls, currentModelId) {
+    const modelReasoningEfforts = {};
+    const declaredModels = {};
+    const add = (modelId) => {
+        const control = controls[modelId];
+        const effortValues = control ? control.effortValues : [...OI_EFFORT_LEVELS];
+        modelReasoningEfforts[modelId] = effortValues;
+        declaredModels[modelId] = control
+            ? { effortValues, ...(control.fastMode !== undefined ? { fastMode: control.fastMode } : {}) }
+            : { effortValues };
+    };
+    for (const model of models)
+        add(model.modelId);
+    if (currentModelId && !(currentModelId in modelReasoningEfforts))
+        add(currentModelId);
+    const digest = createHash('sha1')
+        .update(JSON.stringify(declaredModels))
+        .digest('hex')
+        .slice(0, 12);
+    return {
+        modelReasoningEfforts,
+        modelCapabilities: { version: 1, sourceVersion: `oi-controls-${digest}`, models: declaredModels },
+    };
+}
 export function mergeModelConfigOptions(rawConfigOptions, catalogModels) {
     if (!Array.isArray(rawConfigOptions))
         return [];
@@ -181,19 +264,6 @@ export function mergeModelConfigOptions(rawConfigOptions, catalogModels) {
             options: groupedOptions,
         };
     });
-}
-export function buildModelReasoningEfforts(catalogModels, currentModelId) {
-    const map = {};
-    const levels = [...OI_EFFORT_LEVELS];
-    for (const m of catalogModels) {
-        if (m.modelId) {
-            map[m.modelId] = levels;
-        }
-    }
-    if (currentModelId && !map[currentModelId]) {
-        map[currentModelId] = levels;
-    }
-    return map;
 }
 export function extractCurrentModelId(configOptions) {
     if (!Array.isArray(configOptions))

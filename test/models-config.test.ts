@@ -3,9 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  buildModelReasoningEfforts,
+  buildModelControlMeta,
   filterModelsByProvider,
   loadConfiguredProviders,
+  loadOiModelControls,
   mergeModelConfigOptions,
   parseModelProviderFilter,
   parseSessionConfigMeta,
@@ -32,14 +33,6 @@ describe('models-config', () => {
     ]);
     const modelOpt = merged[0] as { options: Array<{ group: string; options: unknown[] }> };
     expect(modelOpt.options.map((g) => g.group)).toEqual(['anthropic', 'deepseek', 'openai']);
-  });
-
-  it('builds modelReasoningEfforts for all catalog models', () => {
-    const map = buildModelReasoningEfforts([
-      { modelId: 'openai/gpt-6.2-sol', name: 'GPT-6.2 Sol', api: 'responses', context: 256000 },
-    ]);
-    expect(map['openai/gpt-6.2-sol']).toContain('high');
-    expect(map['openai/gpt-6.2-sol']).toContain('max');
   });
 
   it('gives modelId precedence over configOptionValues.model and rejects invalid options', () => {
@@ -137,5 +130,80 @@ describe('provider scope resolution', () => {
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+});
+
+describe('oi per-model controls', () => {
+  it('reads efforts/fast/images from oi config and catalog cache', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'oi-controls-'));
+    try {
+      const cfgDir = path.join(tmp, 'config', 'oi');
+      const cacheDir = path.join(tmp, 'cache', 'oi');
+      fs.mkdirSync(cfgDir, { recursive: true });
+      fs.mkdirSync(cacheDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(cfgDir, 'config.json'),
+        JSON.stringify({
+          providers: {
+            cpamp: {
+              api: 'openai-responses',
+              models: {
+                a: { efforts: ['low', 'high'], images: true, reasoning: true },
+                b: { images: true, reasoning: true },
+                c: { reasoning: false },
+                d: { efforts: ['low'], fast: { tier: 'priority' } },
+              },
+            },
+          },
+        })
+      );
+      fs.writeFileSync(
+        path.join(cacheDir, 'catalog.json'),
+        JSON.stringify({
+          anthropic: {
+            api: 'anthropic-messages',
+            models: { 'claude-x': { efforts: ['low', 'medium', 'high'], reasoning: true } },
+          },
+          openai: { api: 'responses', models: { 'gpt-x': { fast: { tier: 'priority' } } } },
+        })
+      );
+      const env = { ...process.env, XDG_CONFIG_HOME: path.join(tmp, 'config'), XDG_CACHE_HOME: path.join(tmp, 'cache') };
+      const controls = loadOiModelControls(env);
+      expect(controls['cpamp/a']?.effortValues).toEqual(['low', 'high']);
+      expect(controls['cpamp/b']?.effortValues).toEqual(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+      expect(controls['cpamp/c']?.effortValues).toEqual([]);
+      expect(controls['cpamp/d']?.effortValues).toEqual(['low']);
+      expect(controls['cpamp/d']?.fastMode).toBe(true);
+      expect(controls['anthropic/claude-x']?.effortValues).toEqual(['low', 'medium', 'high']);
+      expect(controls['openai/gpt-x']?.fastMode).toBe(true);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('builds modelCapabilities and the legacy map from controls', () => {
+    const models = [
+      { modelId: 'cpamp/a', name: 'A', api: 'responses', context: 1000000 },
+      { modelId: 'cpamp/c', name: 'C', api: 'responses', context: 1000000 },
+    ];
+    const controls = {
+      'cpamp/a': { effortValues: ['low', 'high'], fastMode: false },
+    };
+    const meta = buildModelControlMeta(models, controls, 'cpamp/a');
+    expect(meta.modelCapabilities.version).toBe(1);
+    expect(meta.modelCapabilities.models['cpamp/a']).toEqual({
+      effortValues: ['low', 'high'],
+      fastMode: false,
+    });
+    expect(meta.modelCapabilities.models['cpamp/c']?.effortValues).toEqual([
+      'none',
+      'minimal',
+      'low',
+      'medium',
+      'high',
+      'xhigh',
+      'max',
+    ]);
+    expect(meta.modelReasoningEfforts['cpamp/a']).toEqual(['low', 'high']);
   });
 });

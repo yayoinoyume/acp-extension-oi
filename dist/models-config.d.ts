@@ -48,6 +48,34 @@ export declare function loadConfiguredProviders(env?: NodeJS.ProcessEnv): Set<st
  *   declares none (backward compatible).
  */
 export declare function resolveModelProviderFilter(raw: string | undefined, env?: NodeJS.ProcessEnv): Set<string>;
+/** Per-model controls oi itself knows: reasoning efforts and the Fast toggle. */
+export interface OiModelControls {
+    effortValues: string[];
+    fastMode?: boolean;
+}
+/** `$XDG_CACHE_HOME/oi/catalog.json`, else `~/.cache/oi/catalog.json`. */
+export declare function oiCatalogPath(env?: NodeJS.ProcessEnv): string;
+/**
+ * Reads oi's own per-model metadata (`efforts`, `reasoning`, `fast`) from the
+ * user config (custom providers) and the models.dev catalog cache. `_oi/models`
+ * only reports id/name/api/context, so this is where the real controls live.
+ */
+export declare function loadOiModelControls(env?: NodeJS.ProcessEnv): Record<string, OiModelControls>;
+/**
+ * Builds the Lody session-response metadata for every advertised model:
+ * the current `modelCapabilities` v1 declaration plus the legacy
+ * `modelReasoningEfforts` map, both from oi's real per-model controls.
+ */
+export declare function buildModelControlMeta(models: readonly OiModelInfo[], controls: Record<string, OiModelControls>, currentModelId?: string): {
+    modelReasoningEfforts: Record<string, string[]>;
+    modelCapabilities: {
+        version: 1;
+        sourceVersion: string;
+        models: Record<string, {
+            effortValues: string[];
+            fastMode?: boolean;
+        }>;
+    };
+};
 export declare function mergeModelConfigOptions(rawConfigOptions: unknown, catalogModels: readonly OiModelInfo[]): unknown[];
-export declare function buildModelReasoningEfforts(catalogModels: readonly OiModelInfo[], currentModelId?: string): Record<string, string[]>;
 export declare function extractCurrentModelId(configOptions: unknown): string | undefined;
