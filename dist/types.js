@@ -26,4 +26,15 @@ export class RpcError extends Error {
 export function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
+export function mergeLodyMeta(existingMeta, lodyPatch) {
+    const meta = isRecord(existingMeta) ? existingMeta : {};
+    const lody = isRecord(meta['lody']) ? meta['lody'] : {};
+    return {
+        ...meta,
+        lody: {
+            ...lody,
+            ...lodyPatch,
+        },
+    };
+}
 //# sourceMappingURL=types.js.map

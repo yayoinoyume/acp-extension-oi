@@ -7,22 +7,20 @@ export interface ExtractedUsageOperation {
     usage: ModelUsage;
 }
 /**
- * Resolves the canonical `provider/model` key for an oi event:
- * 1. Prefer `payload.src` after `|` (e.g. `"anthropic-messages|anthropic/claude-opus-5-5"` -> `"anthropic/claude-opus-5-5"`).
- * 2. Fall back to `payload.model` (if it already contains `/` or if no `fallbackModel` has a provider prefix).
- * 3. Fall back to `fallbackModel`.
+ * Resolves oi's SQLite database path with the exact precedence of egoist/oi `src/config.zig:231-288`:
+ * `--db` CLI arg > `OI_DB` env > `$XDG_DATA_HOME/oi/oi.db` > `~/.local/share/oi/oi.db`.
  */
-export declare function resolveEventModelId(payload: Record<string, unknown>, fallbackModel: string): string;
+export declare function resolveOiDbPath(oiArgs?: readonly string[], env?: NodeJS.ProcessEnv, cwd?: string): string;
 /**
- * Extracts disjoint token buckets from an oi `assistant` or `compaction` event.
- *
- * Verified against egoist/oi:
- * - `src/llm.zig:88, 578` & `src/wire/*.zig`: `res.tokens_in` is INCLUSIVE of `cache_read` and `cache_write`.
- * - `src/agent.zig:178-183`: writes `res.tokens_in` to `payload.usage.input_tokens`.
- * - Lody Core (`acp-extension-core/src/usage.ts`): requires DISJOINT buckets where `inputTokens`
- *   excludes `cacheReadInputTokens` and `cacheCreationInputTokens`.
- * - Missing/zero cost stays `undefined` (unknown, never $0).
+ * Best-effort read-only incremental query against `oi.db` using Node 22.5+ built-in `node:sqlite`.
+ * Returns `null` when `node:sqlite` is unavailable (e.g. Node < 22.5) or the DB cannot be read,
+ * allowing callers to fall back seamlessly to `_oi/checkpoint/export`.
  */
+export declare function tryReadUsageEventsFromSqlite(dbPath: string, rootSessionId: string): Promise<{
+    events: OiCheckpointEvent[];
+    headEventId?: string;
+} | null>;
+export declare function resolveEventModelId(payload: Record<string, unknown>, fallbackModel: string): string;
 export declare function extractUsageFromEvent(event: OiCheckpointEvent, fallbackModel: string): ExtractedUsageOperation | null;
 export declare function collectCheckpointEvents(doc: OiCheckpointDocument): OiCheckpointEvent[];
 export declare class UsageTracker {
@@ -31,6 +29,7 @@ export declare class UsageTracker {
     constructor(send: UsageEventSender);
     private ensure;
     seedBaselineFromCheckpoint(sessionId: string, doc: OiCheckpointDocument): void;
+    syncFromEvents(sessionId: string, events: readonly OiCheckpointEvent[], fallbackModel: string): SessionUsageUpdate | undefined;
     syncFromCheckpoint(sessionId: string, doc: OiCheckpointDocument, fallbackModel: string): SessionUsageUpdate | undefined;
     delete(sessionId: string): void;
 }

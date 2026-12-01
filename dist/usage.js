@@ -1,12 +1,125 @@
 import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { LODY_EXTENSION_METHODS, SessionUsageAccumulator, } from 'acp-extension-core';
 import { isRecord } from './types.js';
 /**
- * Resolves the canonical `provider/model` key for an oi event:
- * 1. Prefer `payload.src` after `|` (e.g. `"anthropic-messages|anthropic/claude-opus-5-5"` -> `"anthropic/claude-opus-5-5"`).
- * 2. Fall back to `payload.model` (if it already contains `/` or if no `fallbackModel` has a provider prefix).
- * 3. Fall back to `fallbackModel`.
+ * Resolves oi's SQLite database path with the exact precedence of egoist/oi `src/config.zig:231-288`:
+ * `--db` CLI arg > `OI_DB` env > `$XDG_DATA_HOME/oi/oi.db` > `~/.local/share/oi/oi.db`.
  */
+export function resolveOiDbPath(oiArgs = [], env = process.env, cwd) {
+    const resolveMaybeRelative = (p) => (cwd && !path.isAbsolute(p) ? path.resolve(cwd, p) : p);
+    for (let i = 0; i < oiArgs.length; i += 1) {
+        const arg = oiArgs[i];
+        if (arg === '--db' && oiArgs[i + 1]) {
+            return resolveMaybeRelative(oiArgs[i + 1]);
+        }
+        if (arg.startsWith('--db=') && arg.length > 5) {
+            return resolveMaybeRelative(arg.slice(5));
+        }
+    }
+    if (env['OI_DB'] && env['OI_DB'].trim().length > 0) {
+        return resolveMaybeRelative(env['OI_DB'].trim());
+    }
+    if (env['XDG_DATA_HOME'] && env['XDG_DATA_HOME'].trim().length > 0) {
+        return path.join(env['XDG_DATA_HOME'].trim(), 'oi', 'oi.db');
+    }
+    return path.join(os.homedir(), '.local', 'share', 'oi', 'oi.db');
+}
+/**
+ * Best-effort read-only incremental query against `oi.db` using Node 22.5+ built-in `node:sqlite`.
+ * Returns `null` when `node:sqlite` is unavailable (e.g. Node < 22.5) or the DB cannot be read,
+ * allowing callers to fall back seamlessly to `_oi/checkpoint/export`.
+ */
+export async function tryReadUsageEventsFromSqlite(dbPath, rootSessionId) {
+    if (!dbPath || !existsSync(dbPath))
+        return null;
+    let DatabaseSync;
+    try {
+        const modName = 'node:sqlite';
+        const mod = (await import(modName));
+        if (typeof mod['DatabaseSync'] !== 'function')
+            return null;
+        DatabaseSync = mod['DatabaseSync'];
+    }
+    catch {
+        return null;
+    }
+    let db = null;
+    try {
+        db = new DatabaseSync(dbPath, { readOnly: true });
+        const headRow = db.prepare('SELECT head FROM sessions WHERE id = ?').get(rootSessionId);
+        if (!headRow)
+            return null;
+        // Collect root session + all recursive descendant sessions
+        const sessionIds = new Set([rootSessionId]);
+        const queue = [rootSessionId];
+        const childStmt = db.prepare('SELECT id FROM sessions WHERE parent_session = ?');
+        while (queue.length > 0) {
+            const cur = queue.shift();
+            const rows = childStmt.all(cur);
+            for (const r of rows) {
+                if (r.id && !sessionIds.has(r.id)) {
+                    sessionIds.add(r.id);
+                    queue.push(r.id);
+                }
+            }
+        }
+        const ids = Array.from(sessionIds);
+        const placeholders = ids.map(() => '?').join(',');
+        const rows = db
+            .prepare(
+        // Omit 64-bit nanosecond ts_ns column so Node 22.5+ node:sqlite (readBigInts: false)
+        // never throws ERR_OUT_OF_RANGE on values > Number.MAX_SAFE_INTEGER.
+        `SELECT id, parent_id, kind, tokens_in, tokens_out, payload
+         FROM events
+         WHERE session_id IN (${placeholders}) AND kind IN ('assistant', 'compaction')
+         ORDER BY id`)
+            .all(...ids);
+        const events = [];
+        for (const r of rows) {
+            const rawText = typeof r.payload === 'string'
+                ? r.payload
+                : Buffer.from(r.payload).toString('utf8');
+            let parsedPayload = {};
+            try {
+                const parsed = JSON.parse(rawText);
+                if (isRecord(parsed))
+                    parsedPayload = parsed;
+            }
+            catch {
+                continue;
+            }
+            events.push({
+                id: r.id,
+                parent_id: r.parent_id ?? '',
+                ts_ns: 0,
+                kind: r.kind,
+                plugin_id: '',
+                tokens_in: r.tokens_in ?? 0,
+                tokens_out: r.tokens_out ?? 0,
+                tainted: false,
+                payload: parsedPayload,
+            });
+        }
+        return {
+            events,
+            headEventId: typeof headRow.head === 'string' && headRow.head ? headRow.head : undefined,
+        };
+    }
+    catch {
+        return null;
+    }
+    finally {
+        try {
+            db?.close();
+        }
+        catch {
+            // ignore close errors
+        }
+    }
+}
 export function resolveEventModelId(payload, fallbackModel) {
     const src = typeof payload['src'] === 'string' ? payload['src'] : '';
     if (src) {
@@ -19,8 +132,6 @@ export function resolveEventModelId(payload, fallbackModel) {
     if (rawModel.length > 0) {
         if (rawModel.includes('/'))
             return rawModel;
-        // If fallbackModel matches the bare model suffix (e.g. "anthropic/claude-opus-5-5" vs "claude-opus-5-5"),
-        // prefer the qualified ref so assistant & compaction events share one modelUsage key.
         if (fallbackModel && fallbackModel.endsWith(`/${rawModel}`)) {
             return fallbackModel;
         }
@@ -28,16 +139,6 @@ export function resolveEventModelId(payload, fallbackModel) {
     }
     return fallbackModel || 'unknown';
 }
-/**
- * Extracts disjoint token buckets from an oi `assistant` or `compaction` event.
- *
- * Verified against egoist/oi:
- * - `src/llm.zig:88, 578` & `src/wire/*.zig`: `res.tokens_in` is INCLUSIVE of `cache_read` and `cache_write`.
- * - `src/agent.zig:178-183`: writes `res.tokens_in` to `payload.usage.input_tokens`.
- * - Lody Core (`acp-extension-core/src/usage.ts`): requires DISJOINT buckets where `inputTokens`
- *   excludes `cacheReadInputTokens` and `cacheCreationInputTokens`.
- * - Missing/zero cost stays `undefined` (unknown, never $0).
- */
 export function extractUsageFromEvent(event, fallbackModel) {
     if (event.kind !== 'assistant' && event.kind !== 'compaction')
         return null;
@@ -60,7 +161,6 @@ export function extractUsageFromEvent(event, fallbackModel) {
     const reasoningOutputTokens = rawUsage && typeof rawUsage['reasoning_output_tokens'] === 'number'
         ? Math.max(0, rawUsage['reasoning_output_tokens'])
         : undefined;
-    // Convert oi's inclusive input_tokens into Lody's disjoint uncached inputTokens bucket
     const inputTokens = Math.max(0, inclusiveInput - cacheReadInputTokens - (cacheCreationInputTokens ?? 0));
     if (inputTokens === 0 &&
         outputTokens === 0 &&
@@ -113,10 +213,10 @@ export class UsageTracker {
             }
         }
     }
-    syncFromCheckpoint(sessionId, doc, fallbackModel) {
+    syncFromEvents(sessionId, events, fallbackModel) {
         const state = this.ensure(sessionId);
         let lastEmitted;
-        for (const ev of collectCheckpointEvents(doc)) {
+        for (const ev of events) {
             if (state.baselineEventIds.has(ev.id))
                 continue;
             const op = extractUsageFromEvent(ev, fallbackModel);
@@ -131,6 +231,9 @@ export class UsageTracker {
             }
         }
         return lastEmitted;
+    }
+    syncFromCheckpoint(sessionId, doc, fallbackModel) {
+        return this.syncFromEvents(sessionId, collectCheckpointEvents(doc), fallbackModel);
     }
     delete(sessionId) {
         this.sessions.delete(sessionId);

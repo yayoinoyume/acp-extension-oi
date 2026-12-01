@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 import { LODY_EXTENSION_METHODS, isLodySubagentEvent } from 'acp-extension-core';
 import { isMainEntrypoint, parseCliArgs } from '../src/index.js';
 import { OiAcpProxy } from '../src/proxy.js';
+import { parseSessionNotification } from './lody-schema.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FAKE_OI = path.resolve(__dirname, 'fixtures/fake-oi-rpc.mjs');
@@ -25,6 +26,7 @@ class TestHarness {
   constructor() {
     this.proxy = new OiAcpProxy({
       oiPath: FAKE_OI,
+      env: { ...process.env, OI_DB: '/tmp/custom-inherited.db' },
       input: this.input,
       output: this.output,
       onFatal: (err) => {
@@ -209,6 +211,25 @@ describe('OiAcpProxy end-to-end regressions', () => {
         .filter((n) => n.method === "session/update" && n.params.update?._meta?.lody?.turnId)
         .map((n) => n.params.update._meta.lody.turnId);
       expect(loadedTurnIds.length).toBeGreaterThanOrEqual(2);
+
+      // Verify OI_DB is inherited natively by oi rpc
+      const debugEnv = await h.call("_oi/debug_env", {});
+      expect(debugEnv.OI_DB).toBe("/tmp/custom-inherited.db");
+      expect(debugEnv.OI_NO_UPDATE).toBe("1");
+
+      // Verify parent tool_call_update carries _meta.lody.task (subagents.lifecycle)
+      const taskUpdates = h.notifications.filter(
+        (n) => n.method === "session/update" && n.params.update?._meta?.lody?.task?.kind === "subagent"
+      );
+      expect(taskUpdates.length).toBeGreaterThanOrEqual(2);
+
+      // Validate EVERY emitted session/update against Lody's real zSessionNotification schema
+      const sessionUpdates = h.notifications.filter((n) => n.method === "session/update");
+      expect(sessionUpdates.length).toBeGreaterThan(0);
+      for (const notif of sessionUpdates) {
+        if (notif.params.update?.sessionUpdate === "notice") continue;
+        expect(() => parseSessionNotification(notif.params)).not.toThrow();
+      }
 
       // Verify cross-session _lody/subagents/cancel is rejected with -32002
       const subList = await h.call(LODY_EXTENSION_METHODS.subagentsList, { sessionId: sid });

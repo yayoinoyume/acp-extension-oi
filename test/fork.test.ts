@@ -81,4 +81,24 @@ describe('fork & history', () => {
     expect(turnUpdates).toHaveLength(1);
     expect((turnUpdates[0]!['_meta'] as any).lody.turnId).toBe('oi-event:e_4');
   });
+
+  it('emits one turnId per multi-step turn (on the last assistant event before next user/end)', () => {
+    const multiStepDoc: OiCheckpointDocument = {
+      format: 'oi-checkpoint',
+      version: 3,
+      session: { id: 's_ms', cwd: '/repo', head: 'e_5', title: '', created_ns: 1, parent_session: '', spawn_event: '', agent: '' },
+      events: [
+        { id: 'e_1', parent_id: '', ts_ns: 1, kind: 'user', plugin_id: '', tokens_in: 0, tokens_out: 0, tainted: false, payload: { text: 'run tool' } },
+        { id: 'e_2', parent_id: 'e_1', ts_ns: 2, kind: 'assistant', plugin_id: '', tokens_in: 10, tokens_out: 5, tainted: false, payload: { content: [{ type: 'tool_use', id: 'tc_1', name: 'read', input: {} }] } },
+        { id: 'e_3', parent_id: 'e_2', ts_ns: 3, kind: 'tool_result', plugin_id: '', tokens_in: 0, tokens_out: 0, tainted: false, payload: { tool_use_id: 'tc_1', content: 'ok', is_error: false } },
+        { id: 'e_4', parent_id: 'e_3', ts_ns: 4, kind: 'assistant', plugin_id: '', tokens_in: 10, tokens_out: 5, tainted: false, payload: { content: [{ type: 'text', text: 'done' }] } },
+        { id: 'e_5', parent_id: 'e_4', ts_ns: 5, kind: 'user', plugin_id: '', tokens_in: 0, tokens_out: 0, tainted: false, payload: { text: 'next' } },
+      ],
+    };
+    const updates = buildHistoryReplayUpdates(multiStepDoc);
+    const turnIds = updates
+      .filter((u) => u['sessionUpdate'] === 'session_info_update' && (u['_meta'] as any)?.lody?.turnId)
+      .map((u) => (u['_meta'] as any).lody.turnId);
+    expect(turnIds).toEqual(['oi-event:e_4']);
+  });
 });

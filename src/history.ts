@@ -13,9 +13,12 @@ function toolKind(name: string): string {
 /**
  * Walks the active branch from root to `doc.session.head` and converts oi's
  * persisted events into ordered ACP v1 `session/update` payloads.
- * Always emits `_meta.lody.turnId` on every `assistant` event (including tool-only turns).
+ *
+ * Turn-end granularity: emits `_meta.lody.turnId` once per turn (on the last
+ * `assistant` event before the next `user` event or end of branch), matching
+ * live `syncPostTurnMetadata` turn-end coordinates while still covering tool-only turns.
  */
-export function buildHistoryReplayUpdates(doc: OiCheckpointDocument): Record<string, unknown>[] {
+export function getActiveBranchEvents(doc: OiCheckpointDocument): OiCheckpointEvent[] {
   const events = doc.events ?? [];
   if (events.length === 0) return [];
 
@@ -24,7 +27,6 @@ export function buildHistoryReplayUpdates(doc: OiCheckpointDocument): Record<str
     byId.set(ev.id, ev);
   }
 
-  let branch: OiCheckpointEvent[];
   if (doc.session.head && byId.has(doc.session.head)) {
     const chain: OiCheckpointEvent[] = [];
     const visited = new Set<string>();
@@ -37,18 +39,55 @@ export function buildHistoryReplayUpdates(doc: OiCheckpointDocument): Record<str
       cur = ev.parent_id || undefined;
     }
     chain.reverse();
-    branch = chain;
-  } else {
-    branch = events;
+    return chain;
   }
+  return events;
+}
+
+/**
+ * Returns the turn-end assistant event for every turn on the active branch
+ * (i.e. the last assistant event before the next user event or end of branch).
+ */
+export function getTurnEndAssistantEvents(doc: OiCheckpointDocument): OiCheckpointEvent[] {
+  const branch = getActiveBranchEvents(doc);
+  const turnEnds: OiCheckpointEvent[] = [];
+  let lastAssistant: OiCheckpointEvent | undefined;
+  for (const ev of branch) {
+    if (ev.kind === 'user') {
+      if (lastAssistant) {
+        turnEnds.push(lastAssistant);
+        lastAssistant = undefined;
+      }
+    } else if (ev.kind === 'assistant') {
+      lastAssistant = ev;
+    }
+  }
+  if (lastAssistant) turnEnds.push(lastAssistant);
+  return turnEnds;
+}
+
+export function buildHistoryReplayUpdates(doc: OiCheckpointDocument): Record<string, unknown>[] {
+  const branch = getActiveBranchEvents(doc);
+  if (branch.length === 0) return [];
 
   const updates: Record<string, unknown>[] = [];
+  let pendingTurnEndEventId: string | undefined;
+
+  const flushTurnEnd = () => {
+    if (!pendingTurnEndEventId) return;
+    updates.push({
+      sessionUpdate: 'session_info_update',
+      _meta: { lody: { turnId: formatTurnId(pendingTurnEndEventId) } },
+    });
+    pendingTurnEndEventId = undefined;
+  };
 
   for (const ev of branch) {
     const v = ev.payload;
     if (!isRecord(v)) continue;
 
     if (ev.kind === 'user') {
+      flushTurnEnd();
       const text = typeof v['text'] === 'string' ? v['text'] : '';
       updates.push({
         sessionUpdate: 'user_message_chunk',
@@ -98,11 +137,7 @@ export function buildHistoryReplayUpdates(doc: OiCheckpointDocument): Record<str
           rawInput: input,
         });
       }
-      // Always publish turnId after every assistant event (including tool-only turns)
-      updates.push({
-        sessionUpdate: 'session_info_update',
-        _meta: { lody: { turnId: formatTurnId(ev.id) } },
-      });
+      pendingTurnEndEventId = ev.id;
     } else if (ev.kind === 'tool_result') {
       const toolCallId = typeof v['tool_use_id'] === 'string' ? v['tool_use_id'] : '';
       if (!toolCallId) continue;
@@ -117,5 +152,6 @@ export function buildHistoryReplayUpdates(doc: OiCheckpointDocument): Record<str
     }
   }
 
+  flushTurnEnd();
   return updates;
 }

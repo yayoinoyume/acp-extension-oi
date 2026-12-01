@@ -5,8 +5,9 @@ import {
   type LodySubagentEvent,
   type LodySubagentSnapshot,
   type LodySubagentTask,
+  type LodyTaskMeta,
 } from 'acp-extension-core';
-import { isRecord, type JsonRpcId } from './types.js';
+import { isRecord, mergeLodyMeta, type JsonRpcId, type OiCheckpointDocument } from './types.js';
 
 interface TrackedSubagent {
   childSessionId: string;
@@ -53,16 +54,44 @@ function nowEpochSeconds(): number {
   return Math.floor(Date.now() / 1000);
 }
 
-function mapStopReasonToState(
+const FAILED_STOP_REASONS = new Set([
+  'error',
+  '_stuck',
+  '_budget',
+  '_blocked',
+  'max_turn_requests',
+  'max_tokens',
+  'refusal',
+]);
+
+export function mapStopReasonToState(
   stopReason: string | undefined
 ): { state: LodySubagentSnapshot['state']; taskStatus: LodySubagentTask['status'] } {
   if (stopReason === 'cancelled') {
     return { state: 'cancelled', taskStatus: 'killed' };
   }
-  if (stopReason === 'error' || stopReason === '_stuck' || stopReason === '_budget') {
+  if (stopReason && FAILED_STOP_REASONS.has(stopReason)) {
     return { state: 'failed', taskStatus: 'failed' };
   }
   return { state: 'completed', taskStatus: 'completed' };
+}
+
+function buildTaskMeta(tracked: TrackedSubagent, status: LodyTaskMeta['status']): LodyTaskMeta {
+  return {
+    version: 1,
+    taskId: tracked.runId,
+    kind: 'subagent',
+    status,
+    description: tracked.description,
+    actor: tracked.name,
+    ...(tracked.parentToolCallId ? { parentToolCallId: tracked.parentToolCallId } : {}),
+    startedAtEpochSeconds: tracked.startedAtEpochSeconds,
+    ...(tracked.endedAtEpochSeconds !== null
+      ? { endedAtEpochSeconds: tracked.endedAtEpochSeconds }
+      : {}),
+    ...(tracked.lastToolName ? { lastToolName: tracked.lastToolName } : {}),
+    ...(status === 'failed' && tracked.stopReason ? { error: tracked.stopReason } : {}),
+  };
 }
 
 function pickCachedToolFields(cached: CachedChildToolCall | undefined): Record<string, unknown> {
@@ -93,16 +122,10 @@ export function withSubagentPermissionMeta(
   runId: string,
   origToolCallId: string
 ): Record<string, unknown> {
-  const meta = isRecord(existingMeta) ? existingMeta : {};
-  const lody = isRecord(meta['lody']) ? meta['lody'] : {};
-  return {
-    ...meta,
-    lody: {
-      ...lody,
-      subagentRunId: runId,
-      subagentToolCallId: origToolCallId,
-    },
-  };
+  return mergeLodyMeta(existingMeta, {
+    subagentRunId: runId,
+    subagentToolCallId: origToolCallId,
+  });
 }
 
 export class SubagentBridge {
@@ -150,10 +173,49 @@ export class SubagentBridge {
     return tracked.childSessionId;
   }
 
+  /**
+   * Rebuilds historical completed subagent entries from a restored checkpoint so
+   * `_lody/subagents/list` reflects previously completed subagents after load/resume.
+   */
+  seedFromCheckpoint(rootSessionId: string, doc: OiCheckpointDocument): void {
+    for (const child of doc.children ?? []) {
+      const childSid = child.session.id;
+      if (!childSid || this.byChildId.has(childSid)) continue;
+      const startedAt =
+        child.session.created_ns > 0
+          ? Math.floor(child.session.created_ns / 1_000_000_000)
+          : nowEpochSeconds();
+      const lastEv = child.events?.[child.events.length - 1];
+      const endedAt =
+        lastEv && lastEv.ts_ns > 0 ? Math.floor(lastEv.ts_ns / 1_000_000_000) : startedAt;
+      const runId = randomUUID();
+      const tracked: TrackedSubagent = {
+        childSessionId: childSid,
+        rootSessionId,
+        parentSessionId: child.session.parent_session || rootSessionId,
+        runId,
+        name: child.session.agent || 'subagent',
+        description: child.session.title || child.session.agent || 'Subagent task',
+        status: 'completed',
+        startedAtEpochSeconds: startedAt,
+        endedAtEpochSeconds: endedAt,
+        toolCallCount: 0,
+        toolsUsed: new Set(),
+      };
+      this.byChildId.set(childSid, tracked);
+      this.byRunId.set(runId, tracked);
+    }
+  }
+
   async handleSubagentUpdate(
     parentSessionId: string,
     update: Record<string, unknown>
-  ): Promise<{ rootSessionId: string; childSessionId: string; running: boolean } | null> {
+  ): Promise<{
+    rootSessionId: string;
+    childSessionId: string;
+    running: boolean;
+    parentTaskUpdate?: Record<string, unknown>;
+  } | null> {
     const childSessionId = typeof update['sessionId'] === 'string' ? update['sessionId'] : '';
     if (!childSessionId) return null;
 
@@ -201,6 +263,10 @@ export class SubagentBridge {
           toolCallCount: 0,
           toolsUsed: new Set(),
         };
+        const prev = this.byChildId.get(childSessionId);
+        if (prev && prev.runId !== run.runId) {
+          this.byRunId.delete(prev.runId);
+        }
         this.byChildId.set(childSessionId, tracked);
         this.byRunId.set(run.runId, tracked);
       }
@@ -227,11 +293,31 @@ export class SubagentBridge {
           : {}),
     });
 
-    return { rootSessionId, childSessionId, running: false };
+    // If this subagent is linked to a parent tool call on the root session, emit terminal `_meta.lody.task`
+    let parentTaskUpdate: Record<string, unknown> | undefined;
+    if (tracked && tracked.parentToolCallId && tracked.parentSessionId === tracked.rootSessionId) {
+      const lodyTaskStatus: LodyTaskMeta['status'] =
+        state === 'completed' ? 'completed' : 'failed';
+      parentTaskUpdate = {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: tracked.parentToolCallId,
+        _meta: mergeLodyMeta(undefined, {
+          task: buildTaskMeta(tracked, lodyTaskStatus),
+        }),
+      };
+    }
+
+    return { rootSessionId, childSessionId, running: false, parentTaskUpdate };
   }
 
+  /**
+   * Links a parent `agent` tool_call/tool_call_update to its spawned child session,
+   * strips non-v1 `{ type: "session", sessionId }` content blocks, and attaches
+   * `_meta.lody.task` (`kind: "subagent"`) so `subagents.lifecycle: true` is honored.
+   */
   async linkParentToolCallAndSanitize(
-    update: Record<string, unknown>
+    update: Record<string, unknown>,
+    attachTaskMeta = true
   ): Promise<Record<string, unknown>> {
     const kind = update['sessionUpdate'];
     if ((kind !== 'tool_call_update' && kind !== 'tool_call') || !Array.isArray(update['content'])) {
@@ -240,14 +326,19 @@ export class SubagentBridge {
 
     const toolCallId = typeof update['toolCallId'] === 'string' ? update['toolCallId'] : '';
     const filtered: unknown[] = [];
+    let linkedTracked: TrackedSubagent | undefined;
+
     for (const item of update['content']) {
       if (isRecord(item) && item['type'] === 'session' && typeof item['sessionId'] === 'string') {
         const tracked = this.byChildId.get(item['sessionId']);
-        if (tracked && toolCallId && !tracked.parentToolCallId) {
-          tracked.parentToolCallId = toolCallId;
-          const emitter = this.emitters.get(tracked.rootSessionId);
-          if (emitter) {
-            await emitter.snapshot(tracked.childSessionId, { parentToolCallId: toolCallId });
+        if (tracked) {
+          linkedTracked = tracked;
+          if (toolCallId && !tracked.parentToolCallId) {
+            tracked.parentToolCallId = toolCallId;
+            const emitter = this.emitters.get(tracked.rootSessionId);
+            if (emitter) {
+              await emitter.snapshot(tracked.childSessionId, { parentToolCallId: toolCallId });
+            }
           }
         }
         continue;
@@ -255,10 +346,23 @@ export class SubagentBridge {
       filtered.push(item);
     }
 
-    if (filtered.length === update['content'].length) {
+    if (filtered.length === update['content'].length && !linkedTracked) {
       return update;
     }
-    return { ...update, content: filtered };
+
+    const next: Record<string, unknown> = { ...update, content: filtered };
+    if (attachTaskMeta && linkedTracked) {
+      const taskStatus: LodyTaskMeta['status'] =
+        linkedTracked.status === 'running'
+          ? 'in_progress'
+          : linkedTracked.status === 'completed'
+            ? 'completed'
+            : 'failed';
+      next['_meta'] = mergeLodyMeta(update['_meta'], {
+        task: buildTaskMeta(linkedTracked, taskStatus),
+      });
+    }
+    return next;
   }
 
   async handleChildUpdate(
@@ -280,7 +384,7 @@ export class SubagentBridge {
     ) {
       const sanitized =
         kind === 'tool_call' || kind === 'tool_call_update'
-          ? await this.linkParentToolCallAndSanitize(update)
+          ? await this.linkParentToolCallAndSanitize(update, false)
           : update;
 
       if (kind === 'tool_call' && typeof sanitized['toolCallId'] === 'string') {

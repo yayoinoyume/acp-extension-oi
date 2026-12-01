@@ -14,7 +14,7 @@ User-installed `oi rpc` (OI_NO_UPDATE=1)
 
 ## Features
 
-- **Full multi-provider model catalog**: Merges `_oi/models` into provider-grouped ACP `configOptions` (overcoming `oi rpc`'s 40-model single-provider cap) and publishes `_meta.lody.modelReasoningEfforts`.
+- **Full multi-provider model catalog**: Merges `_oi/models` into provider-grouped ACP `configOptions` (overcoming `oi rpc`'s 40-model single-provider cap) and publishes `_meta.lody.modelReasoningEfforts` (`oi` clamps unsupported effort levels per model).
 - **Startup session config (`_meta.lody.sessionConfig`)**: Strictly validates and applies `model` (`modelId` > `configOptionValues.model`), `mode`, `effort`, and `fast` before returning session creation/restore responses.
 - **Bilateral subagent streaming (`subagentEvents` v1 + `subagents`)**: Translates `oi`'s `subagent_update` and child session updates into `_lody/subagents/event` via `LodySubagentEmitter` with opaque run IDs, rewrites child `session/request_permission` onto the root session, and serves `_lody/subagents/list` and `_lody/subagents/cancel`.
 - **Automatic session title ownership (`sessionTitle` v1)**: Distinguishes `oi`'s immediate first-line placeholder (`titleSource: "fallback"`) from its background LLM title (`titleSource: "generated"`).
@@ -40,7 +40,7 @@ npm run smoke
 In Lody settings, add a Custom ACP Provider with:
 
 - **Command**: `node /path/to/acp-extension-oi/dist/index.js` (or `npx -y acp-extension-oi` once published)
-- **Optional environment**: `OI_PATH=/path/to/oi`, `OI_DB=/path/to/oi.db`
+- **Optional environment**: `OI_PATH=/path/to/oi`, `OI_DB=/path/to/oi.db` (inherited natively by `oi rpc`)
 
 ### Real `oi` Contract Test (Zero API Keys)
 

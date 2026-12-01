@@ -115,3 +115,18 @@ export interface OiCheckpointDocument {
   children?: OiCheckpointChild[];
   blobs?: Record<string, string>;
 }
+
+export function mergeLodyMeta(
+  existingMeta: unknown,
+  lodyPatch: Record<string, unknown>
+): Record<string, unknown> {
+  const meta = isRecord(existingMeta) ? existingMeta : {};
+  const lody = isRecord(meta['lody']) ? meta['lody'] : {};
+  return {
+    ...meta,
+    lody: {
+      ...lody,
+      ...lodyPatch,
+    },
+  };
+}

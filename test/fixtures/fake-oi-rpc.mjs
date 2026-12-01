@@ -131,6 +131,11 @@ rl.on('line', (line) => {
     return;
   }
 
+  if (method === '_oi/debug_env') {
+    send({ jsonrpc: '2.0', id, result: { OI_DB: process.env.OI_DB ?? null, OI_NO_UPDATE: process.env.OI_NO_UPDATE ?? null } });
+    return;
+  }
+
   if (method === 'authenticate') {
     send({ jsonrpc: '2.0', id, result: {} });
     return;
@@ -281,27 +286,33 @@ rl.on('line', (line) => {
     }
     // Mirror Store.allEvents ORDER BY id
     const sortedEvents = [...sess.events].sort((a, b) => a.id.localeCompare(b.id));
-    send({
-      jsonrpc: '2.0',
-      id,
-      result: {
-        format: 'oi-checkpoint',
-        version: 3,
-        session: {
-          id: sess.id,
-          cwd: sess.cwd,
-          head: sess.head,
-          title: sess.title,
-          created_ns: 1795996800000000000,
-          parent_session: '',
-          spawn_event: '',
-          agent: '',
+    // Mirror real egoist/oi src/checkpoint.zig:41-81 which emits multi-line pretty-printed JSON
+    const pretty = JSON.stringify(
+      {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          format: 'oi-checkpoint',
+          version: 3,
+          session: {
+            id: sess.id,
+            cwd: sess.cwd,
+            head: sess.head,
+            title: sess.title,
+            created_ns: 1795996800000000000,
+            parent_session: '',
+            spawn_event: '',
+            agent: '',
+          },
+          events: sortedEvents,
+          children: sess.children,
+          blobs: {},
         },
-        events: sortedEvents,
-        children: sess.children,
-        blobs: {},
       },
-    });
+      null,
+      2
+    );
+    process.stdout.write(pretty + '\n');
     return;
   }
 

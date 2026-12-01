@@ -16,9 +16,12 @@ function toolKind(name) {
 /**
  * Walks the active branch from root to `doc.session.head` and converts oi's
  * persisted events into ordered ACP v1 `session/update` payloads.
- * Always emits `_meta.lody.turnId` on every `assistant` event (including tool-only turns).
+ *
+ * Turn-end granularity: emits `_meta.lody.turnId` once per turn (on the last
+ * `assistant` event before the next `user` event or end of branch), matching
+ * live `syncPostTurnMetadata` turn-end coordinates while still covering tool-only turns.
  */
-export function buildHistoryReplayUpdates(doc) {
+export function getActiveBranchEvents(doc) {
     const events = doc.events ?? [];
     if (events.length === 0)
         return [];
@@ -26,7 +29,6 @@ export function buildHistoryReplayUpdates(doc) {
     for (const ev of events) {
         byId.set(ev.id, ev);
     }
-    let branch;
     if (doc.session.head && byId.has(doc.session.head)) {
         const chain = [];
         const visited = new Set();
@@ -40,17 +42,54 @@ export function buildHistoryReplayUpdates(doc) {
             cur = ev.parent_id || undefined;
         }
         chain.reverse();
-        branch = chain;
+        return chain;
     }
-    else {
-        branch = events;
+    return events;
+}
+/**
+ * Returns the turn-end assistant event for every turn on the active branch
+ * (i.e. the last assistant event before the next user event or end of branch).
+ */
+export function getTurnEndAssistantEvents(doc) {
+    const branch = getActiveBranchEvents(doc);
+    const turnEnds = [];
+    let lastAssistant;
+    for (const ev of branch) {
+        if (ev.kind === 'user') {
+            if (lastAssistant) {
+                turnEnds.push(lastAssistant);
+                lastAssistant = undefined;
+            }
+        }
+        else if (ev.kind === 'assistant') {
+            lastAssistant = ev;
+        }
     }
+    if (lastAssistant)
+        turnEnds.push(lastAssistant);
+    return turnEnds;
+}
+export function buildHistoryReplayUpdates(doc) {
+    const branch = getActiveBranchEvents(doc);
+    if (branch.length === 0)
+        return [];
     const updates = [];
+    let pendingTurnEndEventId;
+    const flushTurnEnd = () => {
+        if (!pendingTurnEndEventId)
+            return;
+        updates.push({
+            sessionUpdate: 'session_info_update',
+            _meta: { lody: { turnId: formatTurnId(pendingTurnEndEventId) } },
+        });
+        pendingTurnEndEventId = undefined;
+    };
     for (const ev of branch) {
         const v = ev.payload;
         if (!isRecord(v))
             continue;
         if (ev.kind === 'user') {
+            flushTurnEnd();
             const text = typeof v['text'] === 'string' ? v['text'] : '';
             updates.push({
                 sessionUpdate: 'user_message_chunk',
@@ -105,11 +144,7 @@ export function buildHistoryReplayUpdates(doc) {
                     rawInput: input,
                 });
             }
-            // Always publish turnId after every assistant event (including tool-only turns)
-            updates.push({
-                sessionUpdate: 'session_info_update',
-                _meta: { lody: { turnId: formatTurnId(ev.id) } },
-            });
+            pendingTurnEndEventId = ev.id;
         }
         else if (ev.kind === 'tool_result') {
             const toolCallId = typeof v['tool_use_id'] === 'string' ? v['tool_use_id'] : '';
@@ -125,6 +160,7 @@ export function buildHistoryReplayUpdates(doc) {
             });
         }
     }
+    flushTurnEnd();
     return updates;
 }
 //# sourceMappingURL=history.js.map

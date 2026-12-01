@@ -87,3 +87,4 @@ export interface OiCheckpointDocument {
     children?: OiCheckpointChild[];
     blobs?: Record<string, string>;
 }
+export declare function mergeLodyMeta(existingMeta: unknown, lodyPatch: Record<string, unknown>): Record<string, unknown>;

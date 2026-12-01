@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { UsageTracker, extractUsageFromEvent, resolveEventModelId } from '../src/usage.js';
+import { UsageTracker, extractUsageFromEvent, resolveEventModelId, resolveOiDbPath, tryReadUsageEventsFromSqlite } from '../src/usage.js';
 import type { OiCheckpointDocument } from '../src/types.js';
 
 describe('usage', () => {
@@ -119,5 +119,13 @@ describe('usage', () => {
     expect(first.usage.cacheReadInputTokens).toBe(20);
     expect(first.usage.costUSD).toBe(0.02);
     expect(typeof first._meta?.lody?.usageScopeId).toBe('string');
+  });
+
+  it('resolves oi.db path with exact oi config precedence and falls back cleanly when unreadable', async () => {
+    expect(resolveOiDbPath(['--db', '/cli/oi.db'], { OI_DB: '/env/oi.db' })).toBe('/cli/oi.db');
+    expect(resolveOiDbPath(['--db=/cli2/oi.db'], { OI_DB: '/env/oi.db' })).toBe('/cli2/oi.db');
+    expect(resolveOiDbPath([], { OI_DB: '/env/oi.db', XDG_DATA_HOME: '/xdg' })).toBe('/env/oi.db');
+    expect(resolveOiDbPath([], { XDG_DATA_HOME: '/xdg' })).toBe('/xdg/oi/oi.db');
+    expect(await tryReadUsageEventsFromSqlite('/nonexistent/path/oi.db', 's_1')).toBeNull();
   });
 });

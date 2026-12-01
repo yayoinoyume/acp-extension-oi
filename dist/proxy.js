@@ -2,13 +2,13 @@ import { LODY_EXTENSION_METHODS } from 'acp-extension-core';
 import { ActivityTracker } from './activity.js';
 import { ADAPTER_NAME, ADAPTER_VERSION, UPSTREAM_CLIENT_CAPABILITIES, buildInitializeResponse, parseClientCapabilities, } from './capabilities.js';
 import { findLatestTurnEventId, formatTurnId, parseForkAtTurnId, remapCheckpointForFork, } from './fork.js';
-import { buildHistoryReplayUpdates } from './history.js';
+import { buildHistoryReplayUpdates, getTurnEndAssistantEvents } from './history.js';
 import { buildModelReasoningEfforts, extractCurrentModelId, mergeModelConfigOptions, parseSessionConfigMeta, } from './models-config.js';
 import { OiRpcProcess } from './oi-process.js';
 import { SubagentBridge, extractAllowOptionIds, withSubagentPermissionMeta, } from './subagents.js';
 import { TitleTracker } from './titles.js';
-import { JSON_RPC_ERROR_CODES, RpcError, isRecord, } from './types.js';
-import { UsageTracker } from './usage.js';
+import { JSON_RPC_ERROR_CODES, RpcError, isRecord, mergeLodyMeta, } from './types.js';
+import { UsageTracker, resolveOiDbPath, tryReadUsageEventsFromSqlite } from './usage.js';
 /**
  * Strict ACP v1 `sessionUpdate` variants accepted by Lody's `zSessionUpdate` schema.
  * Unknown or v2-only updates (e.g. `session_message`, `compaction_update`) are filtered
@@ -31,6 +31,7 @@ const ALLOWED_PASSTHROUGH_SESSION_UPDATES = new Set([
 ]);
 export class OiAcpProxy {
     upstream;
+    dbPath;
     input;
     output;
     onFatal;
@@ -60,6 +61,7 @@ export class OiAcpProxy {
         this.onFatal = options.onFatal;
         this.onClose = options.onClose;
         this.upstream = new OiRpcProcess(options);
+        this.dbPath = resolveOiDbPath(options.oiArgs, options.env, options.cwd);
         this.subagents = new SubagentBridge((method, event) => this.sendNotification(method, event));
         this.usage = new UsageTracker((method, update) => this.sendNotification(method, update));
         this.activity = new ActivityTracker((method, update) => this.sendNotification(method, update));
@@ -373,21 +375,11 @@ export class OiAcpProxy {
         const mergedConfigOptions = mergeModelConfigOptions(raw['configOptions'], this.catalogModels);
         const currentModelId = extractCurrentModelId(mergedConfigOptions);
         const modelReasoningEfforts = buildModelReasoningEfforts(this.catalogModels, currentModelId);
-        const existingMeta = isRecord(raw['_meta']) ? raw['_meta'] : {};
-        const existingLody = isRecord(existingMeta['lody']) ? existingMeta['lody'] : {};
         return {
             ...raw,
             configOptions: mergedConfigOptions,
             ...(Object.keys(modelReasoningEfforts).length > 0
-                ? {
-                    _meta: {
-                        ...existingMeta,
-                        lody: {
-                            ...existingLody,
-                            modelReasoningEfforts,
-                        },
-                    },
-                }
+                ? { _meta: mergeLodyMeta(raw['_meta'], { modelReasoningEfforts }) }
                 : {}),
         };
     }
@@ -455,8 +447,10 @@ export class OiAcpProxy {
     }
     buildLoadReplayTurnMap(doc) {
         const byKey = new Map();
-        for (const ev of doc.events ?? []) {
-            if (ev.kind !== 'assistant' || !isRecord(ev.payload))
+        // Match turn-end granularity of history.ts and live syncPostTurnMetadata:
+        // only tag the last assistant event of each turn.
+        for (const ev of getTurnEndAssistantEvents(doc)) {
+            if (!isRecord(ev.payload))
                 continue;
             const mid = typeof ev.payload['message_id'] === 'string' && ev.payload['message_id']
                 ? ev.payload['message_id']
@@ -489,17 +483,9 @@ export class OiAcpProxy {
         if (!eventId || map.emitted.has(eventId))
             return update;
         map.emitted.add(eventId);
-        const existingMeta = isRecord(update['_meta']) ? update['_meta'] : {};
-        const existingLody = isRecord(existingMeta['lody']) ? existingMeta['lody'] : {};
         return {
             ...update,
-            _meta: {
-                ...existingMeta,
-                lody: {
-                    ...existingLody,
-                    turnId: formatTurnId(eventId),
-                },
-            },
+            _meta: mergeLodyMeta(update['_meta'], { turnId: formatTurnId(eventId) }),
         };
     }
     async handleSessionLoad(downstreamId, params) {
@@ -532,10 +518,7 @@ export class OiAcpProxy {
         if (sessionId) {
             this.sessions.set(sessionId, { sessionId, currentModelId, cwd });
             if (preDoc) {
-                this.usage.seedBaselineFromCheckpoint(sessionId, preDoc);
-                if (preDoc.session.title) {
-                    this.titles.markExistingTitle(sessionId, preDoc.session.title);
-                }
+                this.seedSessionFromDocument(sessionId, preDoc);
             }
             else {
                 await this.seedRestoredSessionState(sessionId, false);
@@ -591,10 +574,7 @@ export class OiAcpProxy {
             const enriched = this.enrichSessionResponse({ ...configured, sessionId: forkedSessionId });
             const currentModelId = extractCurrentModelId(enriched['configOptions']) ?? '';
             this.sessions.set(forkedSessionId, { sessionId: forkedSessionId, currentModelId, cwd });
-            this.usage.seedBaselineFromCheckpoint(forkedSessionId, document);
-            if (document.session.title) {
-                this.titles.markExistingTitle(forkedSessionId, document.session.title);
-            }
+            this.seedSessionFromDocument(forkedSessionId, document);
             return enriched;
         }
         catch (err) {
@@ -707,13 +687,17 @@ export class OiAcpProxy {
     async exportCheckpoint(sessionId) {
         return this.upstream.call('_oi/checkpoint/export', { sessionId });
     }
+    seedSessionFromDocument(sessionId, doc) {
+        this.usage.seedBaselineFromCheckpoint(sessionId, doc);
+        this.subagents.seedFromCheckpoint(sessionId, doc);
+        if (doc.session.title) {
+            this.titles.markExistingTitle(sessionId, doc.session.title);
+        }
+    }
     async seedRestoredSessionState(sessionId, emitLoadedTurnId) {
         try {
             const doc = await this.exportCheckpoint(sessionId);
-            this.usage.seedBaselineFromCheckpoint(sessionId, doc);
-            if (doc.session.title) {
-                this.titles.markExistingTitle(sessionId, doc.session.title);
-            }
+            this.seedSessionFromDocument(sessionId, doc);
             if (emitLoadedTurnId) {
                 const latestEventId = findLatestTurnEventId(doc);
                 if (latestEventId) {
@@ -736,10 +720,18 @@ export class OiAcpProxy {
             return;
         this.usageSyncInFlight.add(sessionId);
         try {
-            const doc = await this.exportCheckpoint(sessionId);
             const fallbackModel = this.sessions.get(sessionId)?.currentModelId ?? '';
-            this.usage.syncFromCheckpoint(sessionId, doc, fallbackModel);
-            const latestEventId = findLatestTurnEventId(doc);
+            const sqliteResult = await tryReadUsageEventsFromSqlite(this.dbPath, sessionId);
+            let latestEventId;
+            if (sqliteResult) {
+                this.usage.syncFromEvents(sessionId, sqliteResult.events, fallbackModel);
+                latestEventId = sqliteResult.headEventId;
+            }
+            else {
+                const doc = await this.exportCheckpoint(sessionId);
+                this.usage.syncFromCheckpoint(sessionId, doc, fallbackModel);
+                latestEventId = findLatestTurnEventId(doc);
+            }
             if (latestEventId) {
                 this.sendNotification('session/update', {
                     sessionId,
@@ -800,6 +792,12 @@ export class OiAcpProxy {
             const res = await this.subagents.handleSubagentUpdate(sessionId, update);
             if (res) {
                 this.activity.setSubagentRunning(res.rootSessionId, res.childSessionId, res.running);
+                if (res.parentTaskUpdate) {
+                    this.sendNotification('session/update', {
+                        sessionId: res.rootSessionId,
+                        update: res.parentTaskUpdate,
+                    });
+                }
             }
             return;
         }
@@ -820,20 +818,12 @@ export class OiAcpProxy {
                 }
                 return;
             }
-            const existingMeta = isRecord(update['_meta']) ? update['_meta'] : {};
-            const existingLody = isRecord(existingMeta['lody']) ? existingMeta['lody'] : {};
             this.sendNotification('session/update', {
                 sessionId,
                 update: {
                     ...update,
                     title: classified.title,
-                    _meta: {
-                        ...existingMeta,
-                        lody: {
-                            ...existingLody,
-                            titleSource: classified.titleSource,
-                        },
-                    },
+                    _meta: mergeLodyMeta(update['_meta'], { titleSource: classified.titleSource }),
                 },
             });
             return;
@@ -848,15 +838,9 @@ export class OiAcpProxy {
             const title = typeof update['title'] === 'string' ? update['title'] : '';
             if (!title)
                 return;
-            const existingMeta = isRecord(update['_meta']) ? update['_meta'] : {};
-            const existingLody = isRecord(existingMeta['lody']) ? existingMeta['lody'] : {};
-            const noticeMeta = {
-                ...existingMeta,
-                lody: {
-                    ...existingLody,
-                    notice: { level: severity, message: title, source: 'oi' },
-                },
-            };
+            const noticeMeta = mergeLodyMeta(update['_meta'], {
+                notice: { level: severity, message: title, source: 'oi' },
+            });
             this.sendNotification('session/update', {
                 sessionId,
                 update: this.clientNoticesEnabled

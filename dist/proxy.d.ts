@@ -8,6 +8,7 @@ export interface OiAcpProxyOptions extends OiProcessOptions {
 }
 export declare class OiAcpProxy {
     private readonly upstream;
+    private readonly dbPath;
     private readonly input;
     private readonly output;
     private readonly onFatal?;
@@ -68,6 +69,7 @@ export declare class OiAcpProxy {
     private handleSubagentsList;
     private handleSubagentsCancel;
     private exportCheckpoint;
+    private seedSessionFromDocument;
     private seedRestoredSessionState;
     private syncPostTurnMetadata;
     private handleUpstreamCancelRequest;

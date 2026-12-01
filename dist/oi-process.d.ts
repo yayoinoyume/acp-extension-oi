@@ -8,12 +8,25 @@ export interface OiProcessOptions {
     graceMs?: number;
 }
 export declare function resolveOiExecutable(explicitPath?: string, env?: NodeJS.ProcessEnv): string;
+/**
+ * Incremental O(N) JSON frame scanner for `oi rpc` stdout.
+ * `oi`'s `_oi/checkpoint/export` emits pretty-printed multi-line JSON (src/checkpoint.zig:41-81),
+ * so frames are delimited by balanced `{}`/`[]` depth (respecting JSON string escapes) rather than `\n`.
+ */
+export declare class JsonFrameScanner {
+    private buffer;
+    private scanIndex;
+    private depth;
+    private inString;
+    private escaped;
+    push(chunk: string): string[];
+}
 export declare class OiRpcProcess extends EventEmitter {
     private child;
     private childPid;
     private nextId;
     private readonly pending;
-    private stdoutBuffer;
+    private readonly scanner;
     private closing;
     private closed;
     private readonly graceMs;
@@ -33,10 +46,6 @@ export declare class OiRpcProcess extends EventEmitter {
     replyError(id: JsonRpcId, code: number, message: string, data?: unknown): void;
     private failAllPending;
     private signalGroup;
-    /**
-     * Immediately sends SIGKILL to the child process group regardless of `closing` state.
-     * Used when a second shutdown signal arrives during graceful teardown.
-     */
     forceKill(): void;
     close(forceImmediately?: boolean): Promise<void>;
 }

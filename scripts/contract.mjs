@@ -27,6 +27,7 @@ fs.writeFileSync(
   [
     JSON.stringify({ text: 'Hello from real oi mock!' }),
     JSON.stringify({ agent: 'title', text: 'Contract test greeting' }),
+    JSON.stringify({ text: 'Second turn reply' }),
   ].join('\n') + '\n'
 );
 
@@ -43,6 +44,19 @@ let nextId = 1;
 rl.on('line', (line) => {
   if (!line.trim()) return;
   const msg = JSON.parse(line);
+  if (msg.method && msg.id !== undefined && msg.id !== null) {
+    // Auto-allow any server request during contract run
+    if (msg.method === 'session/request_permission') {
+      child.stdin.write(
+        `${JSON.stringify({
+          jsonrpc: '2.0',
+          id: msg.id,
+          result: { outcome: { outcome: 'selected', optionId: 'allow' } },
+        })}\n`
+      );
+    }
+    return;
+  }
   if (msg.method) {
     notifications.push(msg);
     return;
@@ -79,12 +93,43 @@ try {
     throw new Error(`Unexpected stopReason: ${promptRes.stopReason}`);
   }
 
+  // Verify titleSource and usage_update were emitted
+  const hasTitle = notifications.some(
+    (n) =>
+      n.method === 'session/update' &&
+      n.params?.update?.sessionUpdate === 'session_info_update' &&
+      n.params?.update?._meta?.lody?.titleSource
+  );
+  if (!hasTitle) throw new Error('Expected titleSource notification');
+
+  const hasUsage = notifications.some(
+    (n) => n.method === 'session/update' && n.params?.update?.sessionUpdate === 'usage_update'
+  );
+  if (!hasUsage) throw new Error('Expected usage_update notification');
+
+  // Verify set_config_option (effort)
+  const cfgRes = await call('session/set_config_option', {
+    sessionId: sess.sessionId,
+    configId: 'effort',
+    value: 'low',
+  });
+  if (!Array.isArray(cfgRes.configOptions)) throw new Error('Expected configOptions');
+
+  // Verify session/fork + second turn + history/read + load + resume
   const forked = await call('session/fork', { sessionId: sess.sessionId, cwd: tmpDir });
   if (!forked.sessionId || forked.sessionId === sess.sessionId) {
     throw new Error('Expected distinct forked sessionId');
   }
 
   await call('_lody/session/history/read', { sessionId: sess.sessionId });
+  await call('session/load', { sessionId: sess.sessionId, cwd: tmpDir, mcpServers: [] });
+  await call('session/resume', { sessionId: forked.sessionId, cwd: tmpDir });
+
+  // Verify session/cancel notification does not break connection
+  child.stdin.write(
+    `${JSON.stringify({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: sess.sessionId } })}\n`
+  );
+  await call('session/list', { cwd: tmpDir });
 
   child.stdin.end();
   const exitCode = await new Promise((resolve) => child.once('exit', (code) => resolve(code)));

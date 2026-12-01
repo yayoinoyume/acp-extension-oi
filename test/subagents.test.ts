@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { isLodySubagentEvent } from 'acp-extension-core';
-import { SubagentBridge } from '../src/subagents.js';
+import { SubagentBridge, mapStopReasonToState } from '../src/subagents.js';
+import type { OiCheckpointDocument } from '../src/types.js';
 
 describe('SubagentBridge', () => {
   it('sanitizes nested grandchild {type: "session"} content in child updates and marks invalid output incomplete', async () => {
@@ -21,7 +22,6 @@ describe('SubagentBridge', () => {
       state: { state: 'running' },
     });
 
-    // Nested child emits tool_call_update carrying { type: "session", sessionId: "s_grandchild" }
     await bridge.handleChildUpdate('s_child', {
       sessionUpdate: 'tool_call_update',
       toolCallId: 'tc_nested_1',
@@ -39,12 +39,91 @@ describe('SubagentBridge', () => {
       { type: 'content', content: { type: 'text', text: 'Nested result' } },
     ]);
 
-    // Malformed output triggers outputIncomplete: true via emitter.output()
     await bridge.handleChildUpdate('s_child', {
       sessionUpdate: 'agent_message_chunk',
       content: { type: 'unsupported_block' },
     });
     expect(events.some((e) => e.type === 'snapshot' && e.snapshot.outputIncomplete === true)).toBe(true);
+  });
+
+  it('attaches _meta.lody.task on parent tool_call_update and emits terminal task update on finish', async () => {
+    const events: any[] = [];
+    const bridge = new SubagentBridge((_m, ev) => events.push(ev));
+    bridge.setSubagentEventsEnabled(true);
+
+    await bridge.handleSubagentUpdate('s_root', {
+      sessionId: 's_child',
+      title: 'Explore files',
+      description: 'explore',
+      state: { state: 'running' },
+    });
+
+    const linked = await bridge.linkParentToolCallAndSanitize({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc_agent_1',
+      content: [{ type: 'session', sessionId: 's_child' }],
+    });
+    const taskMeta = (linked['_meta'] as any)?.lody?.task;
+    expect(taskMeta?.version).toBe(1);
+    expect(taskMeta?.kind).toBe('subagent');
+    expect(taskMeta?.status).toBe('in_progress');
+    expect(taskMeta?.taskId).toBe(events[0].runId);
+
+    const finished = await bridge.handleSubagentUpdate('s_root', {
+      sessionId: 's_child',
+      state: { state: 'idle', stopReason: 'max_turn_requests' },
+    });
+    expect((finished?.parentTaskUpdate?.['_meta'] as any)?.lody?.task?.status).toBe('failed');
+    expect((finished?.parentTaskUpdate?.['_meta'] as any)?.lody?.task?.error).toBe('max_turn_requests');
+  });
+
+  it('maps truncated/blocked stopReasons to failed rather than completed', () => {
+    for (const reason of ['max_turn_requests', 'max_tokens', 'refusal', '_blocked', 'error', '_stuck', '_budget']) {
+      expect(mapStopReasonToState(reason)).toEqual({ state: 'failed', taskStatus: 'failed' });
+    }
+    expect(mapStopReasonToState('cancelled')).toEqual({ state: 'cancelled', taskStatus: 'killed' });
+    expect(mapStopReasonToState('end_turn')).toEqual({ state: 'completed', taskStatus: 'completed' });
+  });
+
+  it('rebuilds historical subagents from checkpoint on restore without leaking childSessionId', () => {
+    const bridge = new SubagentBridge(() => undefined);
+    const doc: OiCheckpointDocument = {
+      format: 'oi-checkpoint',
+      version: 3,
+      session: {
+        id: 's_root',
+        cwd: '/repo',
+        head: 'e_1',
+        title: 'Root',
+        created_ns: 1795996800000000000,
+        parent_session: '',
+        spawn_event: '',
+        agent: '',
+      },
+      events: [],
+      children: [
+        {
+          session: {
+            id: 's_hist_child',
+            cwd: '/repo',
+            head: 'ce_1',
+            title: 'Old search',
+            created_ns: 1795996800000000000,
+            parent_session: 's_root',
+            spawn_event: 'e_1',
+            agent: 'explore',
+          },
+          events: [],
+        },
+      ],
+    };
+
+    bridge.seedFromCheckpoint('s_root', doc);
+    const tasks = bridge.listTasks('s_root');
+    expect(tasks).toHaveLength(1);
+    expect(tasks[0]!.status).toBe('completed');
+    expect(tasks[0]!.taskId).not.toBe('s_hist_child');
+    expect(tasks[0]!.description).toBe('Old search');
   });
 
   it('enforces rootSessionId ownership on getChildSessionIdByRunId and emits disconnect snapshots', async () => {

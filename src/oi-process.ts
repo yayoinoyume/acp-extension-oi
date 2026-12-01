@@ -49,29 +49,82 @@ function isProcessGroupAlive(pid: number): boolean {
   }
 }
 
+/**
+ * Incremental O(N) JSON frame scanner for `oi rpc` stdout.
+ * `oi`'s `_oi/checkpoint/export` emits pretty-printed multi-line JSON (src/checkpoint.zig:41-81),
+ * so frames are delimited by balanced `{}`/`[]` depth (respecting JSON string escapes) rather than `\n`.
+ */
+export class JsonFrameScanner {
+  private buffer = '';
+  private scanIndex = 0;
+  private depth = 0;
+  private inString = false;
+  private escaped = false;
 
-function findJsonValueEnd(text: string): number {
-  const first = text[0];
-  if (first !== '{' && first !== '[') return text.indexOf('\n') + 1 || -1;
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let i = 0; i < text.length; i += 1) {
-    const c = text[i];
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (c === '\\') escaped = true;
-      else if (c === '"') inString = false;
-      continue;
-    }
-    if (c === '"') inString = true;
-    else if (c === '{' || c === '[') depth += 1;
-    else if (c === '}' || c === ']') {
-      depth -= 1;
-      if (depth === 0) return i + 1;
+  push(chunk: string): string[] {
+    this.buffer += chunk;
+    const frames: string[] = [];
+
+    while (true) {
+      if (this.depth === 0 && this.scanIndex === 0) {
+        const lead = this.buffer.search(/\S/);
+        if (lead === -1) {
+          this.buffer = '';
+          return frames;
+        }
+        if (lead > 0) {
+          this.buffer = this.buffer.slice(lead);
+        }
+        const first = this.buffer[0];
+        if (first !== '{' && first !== '[') {
+          const nl = this.buffer.indexOf('\n');
+          if (nl === -1) return frames;
+          const badLine = this.buffer.slice(0, nl).trim();
+          this.buffer = this.buffer.slice(nl + 1);
+          if (badLine.length > 0) frames.push(badLine);
+          continue;
+        }
+      }
+
+      let frameEnd = -1;
+      for (let i = this.scanIndex; i < this.buffer.length; i += 1) {
+        const c = this.buffer[i];
+        if (this.inString) {
+          if (this.escaped) {
+            this.escaped = false;
+          } else if (c === '\\') {
+            this.escaped = true;
+          } else if (c === '"') {
+            this.inString = false;
+          }
+          continue;
+        }
+        if (c === '"') {
+          this.inString = true;
+        } else if (c === '{' || c === '[') {
+          this.depth += 1;
+        } else if (c === '}' || c === ']') {
+          this.depth -= 1;
+          if (this.depth === 0) {
+            frameEnd = i + 1;
+            break;
+          }
+        }
+      }
+
+      if (frameEnd === -1) {
+        this.scanIndex = this.buffer.length;
+        return frames;
+      }
+
+      frames.push(this.buffer.slice(0, frameEnd));
+      this.buffer = this.buffer.slice(frameEnd);
+      this.scanIndex = 0;
+      this.depth = 0;
+      this.inString = false;
+      this.escaped = false;
     }
   }
-  return -1;
 }
 
 export class OiRpcProcess extends EventEmitter {
@@ -79,7 +132,7 @@ export class OiRpcProcess extends EventEmitter {
   private childPid: number | undefined;
   private nextId = 1;
   private readonly pending = new Map<string, PendingCall>();
-  private stdoutBuffer = '';
+  private readonly scanner = new JsonFrameScanner();
   private closing = false;
   private closed = false;
   private readonly graceMs: number;
@@ -90,7 +143,6 @@ export class OiRpcProcess extends EventEmitter {
 
   constructor(options: OiProcessOptions = {}) {
     super();
-    // Allow enough time for oi rpc's waitIdleAll / title.drain on EOF before SIGTERM
     this.graceMs = options.graceMs ?? 2500;
     this.oiExecutable = resolveOiExecutable(options.oiPath, options.env);
     this.oiArgs = ['rpc', ...(options.oiArgs ?? [])];
@@ -150,21 +202,8 @@ export class OiRpcProcess extends EventEmitter {
   }
 
   private onStdoutData(chunk: string): void {
-    this.stdoutBuffer += chunk;
-    // Audit workaround: oi's `_oi/checkpoint/export` reply is pretty-printed
-    // (multi-line JSON), so frames must be scanned by brace depth, not by newline.
-    while (true) {
-      const lead = this.stdoutBuffer.search(/\S/);
-      if (lead === -1) {
-        this.stdoutBuffer = '';
-        return;
-      }
-      if (lead > 0) this.stdoutBuffer = this.stdoutBuffer.slice(lead);
-      const end = findJsonValueEnd(this.stdoutBuffer);
-      if (end === -1) return;
-      const frame = this.stdoutBuffer.slice(0, end);
-      this.stdoutBuffer = this.stdoutBuffer.slice(end);
-      if (frame.length > 0) this.handleLine(frame);
+    for (const frame of this.scanner.push(chunk)) {
+      this.handleLine(frame);
     }
   }
 
@@ -286,10 +325,6 @@ export class OiRpcProcess extends EventEmitter {
     }
   }
 
-  /**
-   * Immediately sends SIGKILL to the child process group regardless of `closing` state.
-   * Used when a second shutdown signal arrives during graceful teardown.
-   */
   forceKill(): void {
     this.closing = true;
     const pid = this.child?.pid ?? this.childPid;
