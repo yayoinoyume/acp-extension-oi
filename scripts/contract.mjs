@@ -41,9 +41,25 @@ const pending = new Map();
 const notifications = [];
 let nextId = 1;
 
+function rejectAll(err) {
+  for (const { reject } of pending.values()) reject(err);
+  pending.clear();
+}
+
+child.once('error', (err) => rejectAll(err));
+child.once('exit', (code, signal) => {
+  rejectAll(new Error(`adapter exited early (code=${code}, signal=${signal})`));
+});
+
 rl.on('line', (line) => {
   if (!line.trim()) return;
-  const msg = JSON.parse(line);
+  let msg;
+  try {
+    msg = JSON.parse(line);
+  } catch (err) {
+    rejectAll(err);
+    return;
+  }
   if (msg.method && msg.id !== undefined && msg.id !== null) {
     // Auto-allow any server request during contract run
     if (msg.method === 'session/request_permission') {
@@ -132,10 +148,18 @@ try {
   await call('session/list', { cwd: tmpDir });
 
   child.stdin.end();
-  const exitCode = await new Promise((resolve) => child.once('exit', (code) => resolve(code)));
+  const exitCode =
+    child.exitCode !== null
+      ? child.exitCode
+      : await new Promise((resolve) => child.once('exit', (code) => resolve(code)));
   if (exitCode !== 0) throw new Error(`Expected exit 0, got ${exitCode}`);
 
   console.log('contract: OK');
 } finally {
+  rl.close();
+  if (child.exitCode === null && child.signalCode === null) {
+    child.stdin.end();
+    child.kill('SIGTERM');
+  }
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }

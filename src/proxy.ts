@@ -1,6 +1,6 @@
+import path from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { LODY_EXTENSION_METHODS } from 'acp-extension-core';
-import { ActivityTracker } from './activity.js';
 import {
   ADAPTER_NAME,
   ADAPTER_VERSION,
@@ -55,13 +55,11 @@ export interface OiAcpProxyOptions extends OiProcessOptions {
 }
 
 interface ActiveSessionInfo {
-  sessionId: string;
   currentModelId: string;
-  cwd: string;
+  lastEmittedTurnId?: string;
 }
 
 interface PendingDownstreamPermission {
-  downstreamId: string;
   upstreamId: JsonRpcId;
   rootSessionId: string;
   isSubagent: boolean;
@@ -100,14 +98,13 @@ export class OiAcpProxy {
   private readonly subagents: SubagentBridge;
   private readonly titles = new TitleTracker();
   private readonly usage: UsageTracker;
-  private readonly activity: ActivityTracker;
 
   private readonly sessions = new Map<string, ActiveSessionInfo>();
   private readonly pendingDownstreamRequests = new Map<string, PendingDownstreamPermission>();
   private readonly upstreamPermIdToDownstreamId = new Map<string, string>();
   private readonly inflightDownstreamToUpstreamId = new Map<string, string>();
   private readonly usageSyncInFlight = new Map<string, Promise<void>>();
-  private readonly usageSyncPending = new Set<string>();
+  private readonly usageSyncPending = new Map<string, boolean>();
   private readonly loadReplayTurnMaps = new Map<string, { byKey: Map<string, string>; emitted: Set<string> }>();
 
   private catalogModels: OiModelInfo[] = [];
@@ -138,7 +135,6 @@ export class OiAcpProxy {
     this.modelControls = oiConfig.modelControls;
     this.subagents = new SubagentBridge((method, event) => this.sendNotification(method, event));
     this.usage = new UsageTracker((method, update) => this.sendNotification(method, update));
-    this.activity = new ActivityTracker((method, update) => this.sendNotification(method, update));
 
     this.bindUpstream();
   }
@@ -211,7 +207,7 @@ export class OiAcpProxy {
       this.forceKillUpstream();
       return;
     }
-    if (this.closed) return;
+    if (this.closed || this.fatalInProgress) return;
     this.closed = true;
     await this.upstream.close(false);
     if (invokeOnClose) {
@@ -249,7 +245,13 @@ export class OiAcpProxy {
       const line = this.inBuffer.slice(0, idx).trim();
       this.inBuffer = this.inBuffer.slice(idx + 1);
       if (line.length > 0) {
-        void this.onDownstreamLine(line);
+        void this.onDownstreamLine(line).catch((err) => {
+          if (!this.closed) {
+            process.stderr.write(
+              `acp-extension-oi downstream line error: ${err instanceof Error ? err.message : String(err)}\n`
+            );
+          }
+        });
       }
       idx = this.inBuffer.indexOf('\n');
     }
@@ -312,13 +314,16 @@ export class OiAcpProxy {
   private finishSubagentPermissionMirror(upstreamId: JsonRpcId, status: 'completed' | 'failed'): void {
     const rewritten = this.subagents.consumePendingPermission(upstreamId);
     if (!rewritten) return;
+    const subagentMeta = this.subagents.isSubagentEventsEnabled()
+      ? withSubagentPermissionMeta(undefined, rewritten.runId, rewritten.origToolCallId)
+      : undefined;
     this.sendNotification('session/update', {
       sessionId: rewritten.rootSessionId,
       update: {
         sessionUpdate: 'tool_call_update',
         toolCallId: rewritten.rewrittenToolCallId,
         status,
-        _meta: withSubagentPermissionMeta(undefined, rewritten.runId, rewritten.origToolCallId),
+        ...(subagentMeta ? { _meta: subagentMeta } : {}),
       },
     });
   }
@@ -330,7 +335,6 @@ export class OiAcpProxy {
     this.pendingDownstreamRequests.delete(key);
     this.upstreamPermIdToDownstreamId.delete(String(pending.upstreamId));
 
-    this.activity.decrementPermission(pending.rootSessionId);
 
     if (pending.isSubagent) {
       const resultObj = isRecord(msg['result']) ? msg['result'] : null;
@@ -343,16 +347,24 @@ export class OiAcpProxy {
       this.finishSubagentPermissionMirror(pending.upstreamId, allowed ? 'completed' : 'failed');
     }
 
-    if ('error' in msg && isRecord(msg['error'])) {
-      const code =
-        typeof msg['error']['code'] === 'number'
-          ? msg['error']['code']
-          : JSON_RPC_ERROR_CODES.INTERNAL_ERROR;
-      const message =
-        typeof msg['error']['message'] === 'string' ? msg['error']['message'] : 'client error';
-      this.upstream.replyError(pending.upstreamId, code, message, msg['error']['data']);
-    } else {
-      this.upstream.replyResult(pending.upstreamId, msg['result']);
+    try {
+      if ('error' in msg && isRecord(msg['error'])) {
+        const code =
+          typeof msg['error']['code'] === 'number'
+            ? msg['error']['code']
+            : JSON_RPC_ERROR_CODES.INTERNAL_ERROR;
+        const message =
+          typeof msg['error']['message'] === 'string' ? msg['error']['message'] : 'client error';
+        this.upstream.replyError(pending.upstreamId, code, message, msg['error']['data']);
+      } else {
+        this.upstream.replyResult(pending.upstreamId, msg['result']);
+      }
+    } catch (err) {
+      if (!this.closed) {
+        process.stderr.write(
+          `acp-extension-oi upstream reply error: ${err instanceof Error ? err.message : String(err)}\n`
+        );
+      }
     }
   }
 
@@ -570,7 +582,6 @@ export class OiAcpProxy {
       this.stripMetaForUpstream(params)
     )) as Record<string, unknown>;
     const sessionId = typeof raw['sessionId'] === 'string' ? raw['sessionId'] : '';
-    const cwd = isRecord(params) && typeof params['cwd'] === 'string' ? params['cwd'] : '';
 
     let configured: Record<string, unknown>;
     try {
@@ -585,7 +596,7 @@ export class OiAcpProxy {
     const enriched = this.enrichSessionResponse(configured);
     const currentModelId = extractCurrentModelId(enriched['configOptions']) ?? '';
     if (sessionId) {
-      this.sessions.set(sessionId, { sessionId, currentModelId, cwd });
+      this.sessions.set(sessionId, { currentModelId });
     }
     return enriched;
   }
@@ -635,7 +646,6 @@ export class OiAcpProxy {
     parseSessionConfigMeta(params);
     const sessionId =
       isRecord(params) && typeof params['sessionId'] === 'string' ? params['sessionId'] : '';
-    const cwd = isRecord(params) && typeof params['cwd'] === 'string' ? params['cwd'] : '';
 
     let preDoc: OiCheckpointDocument | undefined;
     if (sessionId) {
@@ -679,7 +689,7 @@ export class OiAcpProxy {
     const currentModelId = extractCurrentModelId(enriched['configOptions']) ?? '';
 
     if (sessionId) {
-      this.sessions.set(sessionId, { sessionId, currentModelId, cwd });
+      this.sessions.set(sessionId, { currentModelId });
       if (preDoc) {
         this.seedSessionFromDocument(sessionId, preDoc);
       } else {
@@ -693,7 +703,6 @@ export class OiAcpProxy {
     parseSessionConfigMeta(params);
     const sessionId =
       isRecord(params) && typeof params['sessionId'] === 'string' ? params['sessionId'] : '';
-    const cwd = isRecord(params) && typeof params['cwd'] === 'string' ? params['cwd'] : '';
 
     let preDoc: OiCheckpointDocument | undefined;
     if (sessionId) {
@@ -732,7 +741,7 @@ export class OiAcpProxy {
     const currentModelId = extractCurrentModelId(enriched['configOptions']) ?? '';
 
     if (sessionId) {
-      this.sessions.set(sessionId, { sessionId, currentModelId, cwd });
+      this.sessions.set(sessionId, { currentModelId });
       if (preDoc) {
         this.seedSessionFromDocument(sessionId, preDoc);
       } else {
@@ -754,11 +763,27 @@ export class OiAcpProxy {
     if (!sourceSessionId) {
       throw new RpcError(JSON_RPC_ERROR_CODES.INVALID_PARAMS, 'sessionId is required');
     }
-    if (!cwd) {
-      throw new RpcError(JSON_RPC_ERROR_CODES.INVALID_PARAMS, 'cwd is required');
+    if (!cwd || !path.isAbsolute(cwd)) {
+      throw new RpcError(JSON_RPC_ERROR_CODES.INVALID_PARAMS, 'cwd must be an absolute path');
     }
 
-    const exported = await this.exportCheckpoint(sourceSessionId);
+    let exported: OiCheckpointDocument;
+    try {
+      exported = await this.exportCheckpoint(sourceSessionId);
+    } catch (err) {
+      if (
+        err instanceof RpcError &&
+        err.code === JSON_RPC_ERROR_CODES.INVALID_PARAMS &&
+        /no such session|not found/i.test(err.message)
+      ) {
+        throw new RpcError(
+          JSON_RPC_ERROR_CODES.RESOURCE_NOT_FOUND,
+          `Session not found: ${sourceSessionId}`,
+          { sessionId: sourceSessionId }
+        );
+      }
+      throw err;
+    }
     const { document, forkedSessionId } = remapCheckpointForFork(exported, {
       targetEventId,
       cwd,
@@ -784,7 +809,7 @@ export class OiAcpProxy {
       const configured = await this.applyStartupSessionConfig(forkedSessionId, params, raw);
       const enriched = this.enrichSessionResponse({ ...configured, sessionId: forkedSessionId });
       const currentModelId = extractCurrentModelId(enriched['configOptions']) ?? '';
-      this.sessions.set(forkedSessionId, { sessionId: forkedSessionId, currentModelId, cwd });
+      this.sessions.set(forkedSessionId, { currentModelId });
       this.seedSessionFromDocument(forkedSessionId, document);
       return enriched;
     } catch (err) {
@@ -810,7 +835,6 @@ export class OiAcpProxy {
       this.subagents.clearSession(sessionId);
       this.titles.delete(sessionId);
       this.usage.delete(sessionId);
-      this.activity.delete(sessionId);
       for (const [downId, pending] of this.pendingDownstreamRequests.entries()) {
         if (pending.rootSessionId === sessionId) {
           this.pendingDownstreamRequests.delete(downId);
@@ -838,7 +862,6 @@ export class OiAcpProxy {
     if (sessionId) {
       const text = this.extractPromptText(params);
       if (text) this.titles.recordFirstPrompt(sessionId, text);
-      this.activity.beginPrompt(sessionId);
     }
 
     try {
@@ -849,9 +872,8 @@ export class OiAcpProxy {
       );
     } finally {
       if (sessionId) {
-        // Sync usage & turnId even if a multi-step turn failed midway
-        await this.syncPostTurnMetadata(sessionId);
-        this.activity.endPrompt(sessionId);
+        // Sync usage & emit turn-end turnId even if a multi-step turn failed midway
+        await this.syncPostTurnMetadata(sessionId, true);
       }
     }
   }
@@ -949,6 +971,11 @@ export class OiAcpProxy {
     if (doc.session.title) {
       this.titles.markExistingTitle(sessionId, doc.session.title);
     }
+    const latestEventId = findLatestTurnEventId(doc);
+    const sess = this.sessions.get(sessionId);
+    if (latestEventId && sess) {
+      sess.lastEmittedTurnId = formatTurnId(latestEventId);
+    }
   }
 
   private async seedRestoredSessionState(sessionId: string): Promise<void> {
@@ -960,10 +987,11 @@ export class OiAcpProxy {
     }
   }
 
-  private async syncPostTurnMetadata(sessionId: string): Promise<void> {
+  private async syncPostTurnMetadata(sessionId: string, emitTurnId: boolean): Promise<void> {
     const existing = this.usageSyncInFlight.get(sessionId);
     if (existing) {
-      this.usageSyncPending.add(sessionId);
+      const prevEmit = this.usageSyncPending.get(sessionId) ?? false;
+      this.usageSyncPending.set(sessionId, prevEmit || emitTurnId);
       await existing;
       // Wait for any follow-up pass spawned when the first pass finished
       const followUp = this.usageSyncInFlight.get(sessionId);
@@ -971,9 +999,10 @@ export class OiAcpProxy {
       return;
     }
 
+    let shouldEmitTurnId = emitTurnId;
     const run = (async () => {
       try {
-        do {
+        while (true) {
           this.usageSyncPending.delete(sessionId);
           if (this.closed || !this.sessions.has(sessionId)) break;
           const fallbackModel = this.sessions.get(sessionId)?.currentModelId ?? '';
@@ -990,16 +1019,25 @@ export class OiAcpProxy {
             latestEventId = findLatestTurnEventId(doc);
           }
 
-          if (latestEventId && !this.closed && this.sessions.has(sessionId)) {
-            this.sendNotification('session/update', {
-              sessionId,
-              update: {
-                sessionUpdate: 'session_info_update',
-                _meta: { lody: { turnId: formatTurnId(latestEventId) } },
-              },
-            });
+          if (shouldEmitTurnId && latestEventId && !this.closed) {
+            const sess = this.sessions.get(sessionId);
+            const turnId = formatTurnId(latestEventId);
+            if (sess && sess.lastEmittedTurnId !== turnId) {
+              sess.lastEmittedTurnId = turnId;
+              this.sendNotification('session/update', {
+                sessionId,
+                update: {
+                  sessionUpdate: 'session_info_update',
+                  _meta: { lody: { turnId } },
+                },
+              });
+            }
           }
-        } while (this.usageSyncPending.has(sessionId) && !this.closed);
+
+          const nextEmit = this.usageSyncPending.get(sessionId);
+          if (nextEmit === undefined || this.closed) break;
+          shouldEmitTurnId = nextEmit;
+        }
       } catch {
         // Never fail a settled turn due to optional telemetry sync
       } finally {
@@ -1029,7 +1067,6 @@ export class OiAcpProxy {
     const pending = this.pendingDownstreamRequests.get(downstreamId);
     if (pending) {
       this.pendingDownstreamRequests.delete(downstreamId);
-      this.activity.decrementPermission(pending.rootSessionId);
       if (pending.isSubagent) {
         this.finishSubagentPermissionMirror(pending.upstreamId, 'failed');
       }
@@ -1061,7 +1098,6 @@ export class OiAcpProxy {
     if (kind === 'subagent_update') {
       const res = await this.subagents.handleSubagentUpdate(sessionId, update);
       if (res) {
-        this.activity.setSubagentRunning(res.rootSessionId, res.childSessionId, res.running);
         if (res.parentTaskUpdate) {
           this.sendNotification('session/update', {
             sessionId: res.rootSessionId,
@@ -1155,7 +1191,7 @@ export class OiAcpProxy {
     if (kind === 'usage_update') {
       this.sendNotification('session/update', msg.params);
       if (this.sessions.has(sessionId)) {
-        void this.syncPostTurnMetadata(sessionId);
+        void this.syncPostTurnMetadata(sessionId, false);
       }
       return;
     }
@@ -1176,14 +1212,12 @@ export class OiAcpProxy {
         const rewritten = this.subagents.rewriteChildPermissionRequest(req.id, req.params);
         if (rewritten) {
           this.pendingDownstreamRequests.set(downstreamId, {
-            downstreamId,
             upstreamId: req.id,
             rootSessionId: rewritten.rootSessionId,
             isSubagent: true,
             allowOptionIds: rewritten.allowOptionIds,
           });
           this.upstreamPermIdToDownstreamId.set(String(req.id), downstreamId);
-          this.activity.incrementPermission(rewritten.rootSessionId);
           this.sendNotification('session/update', {
             sessionId: rewritten.rootSessionId,
             update: rewritten.pendingToolCallUpdate,
@@ -1199,14 +1233,12 @@ export class OiAcpProxy {
       }
 
       this.pendingDownstreamRequests.set(downstreamId, {
-        downstreamId,
         upstreamId: req.id,
         rootSessionId: sessionId,
         isSubagent: false,
         allowOptionIds: extractAllowOptionIds(req.params['options']),
       });
       this.upstreamPermIdToDownstreamId.set(String(req.id), downstreamId);
-      if (sessionId) this.activity.incrementPermission(sessionId);
       this.writeDownstream({
         jsonrpc: '2.0',
         id: downstreamId,

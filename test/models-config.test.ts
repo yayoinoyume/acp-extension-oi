@@ -365,4 +365,51 @@ describe('oi per-model controls', () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  it('clamps unsupported effort downward to highest <= want (matching oi catalog.zig) and recognizes ANTHROPIC_AUTH_TOKEN', () => {
+    const raw = [
+      {
+        id: 'model',
+        name: 'Model',
+        category: 'model',
+        type: 'select',
+        currentValue: 'google/gemini-pro',
+        options: [{ value: 'google/gemini-pro', name: 'Gemini Pro' }],
+      },
+      {
+        id: 'effort',
+        name: 'Effort',
+        category: 'thought_level',
+        type: 'select',
+        currentValue: 'max',
+        options: [
+          { value: 'low', name: 'Low' },
+          { value: 'medium', name: 'Medium' },
+          { value: 'high', name: 'High' },
+          { value: 'max', name: 'Max' },
+        ],
+      },
+    ];
+    const controls = new Map([['google/gemini-pro', { effortValues: ['low', 'medium', 'high'], fastMode: false }]]);
+    const merged = mergeModelConfigOptions(
+      raw,
+      [{ modelId: 'google/gemini-pro', name: 'Gemini Pro', api: 'google', context: 1000000 }],
+      controls
+    );
+    const effortOpt = merged.find((o) => (o as { id?: string }).id === 'effort') as { currentValue: string };
+    expect(effortOpt.currentValue).toBe('high');
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'oi-ant-tok-'));
+    try {
+      fs.mkdirSync(path.join(tmp, 'oi'));
+      fs.writeFileSync(
+        path.join(tmp, 'oi', 'config.json'),
+        JSON.stringify({ providers: { cpamp: { api: 'openai-responses' } } })
+      );
+      const state = loadOiConfigState({ HOME: tmp, XDG_CONFIG_HOME: tmp, ANTHROPIC_AUTH_TOKEN: 'tok-123' });
+      expect([...state.configuredProviders].sort()).toEqual(['anthropic', 'cpamp']);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

@@ -147,4 +147,47 @@ describe('SubagentBridge', () => {
     expect(disconnected.snapshot.outputIncomplete).toBe(true);
     expect(disconnected.snapshot.reason?.code).toBe('disconnected');
   });
+
+  it('omits _meta.lody.subagentRunId when subagentEvents is not negotiated and uses encoded subagent toolCallId', async () => {
+    const bridge = new SubagentBridge(() => undefined);
+    bridge.setSubagentEventsEnabled(false);
+    await bridge.handleSubagentUpdate('s_root', {
+      sessionId: 's_child_nogate',
+      title: 'Sub',
+      description: 'explore',
+      state: { state: 'running' },
+    });
+    const rewritten = bridge.rewriteChildPermissionRequest(10, {
+      sessionId: 's_child_nogate',
+      toolCall: { toolCallId: 'tc/1', title: 'bash' },
+      options: [{ optionId: 'allow', kind: 'allow_once', name: 'Allow' }],
+    });
+    expect(rewritten).not.toBeNull();
+    expect(rewritten!.rewrittenParams['sessionId']).toBe('s_root');
+    expect(rewritten!.rewrittenParams['_meta']).toBeUndefined();
+    expect((rewritten!.rewrittenParams['toolCall'] as any).toolCallId).toMatch(/^subagent:[^:]+:tc%2F1$/);
+  });
+
+  it('preserves historical endedAtEpochSeconds on idle replay and clears cachedChildToolCalls on finish', async () => {
+    const bridge = new SubagentBridge(() => undefined);
+    bridge.setSubagentEventsEnabled(false);
+    bridge.seedFromCheckpoint('s_root', {
+      format: 'oi-checkpoint',
+      version: 3,
+      session: { id: 's_root', cwd: '/tmp', head: 'e_1', title: '', created_ns: 1_000_000_000, parent_session: '', spawn_event: '', agent: '' },
+      events: [{ id: 'e_1', parent_id: '', ts_ns: 1_000_000_000, kind: 'user', plugin_id: '', tokens_in: 0, tokens_out: 0, tainted: false, payload: { text: 'hi' } }],
+      children: [
+        {
+          session: { id: 's_hist_child', cwd: '/tmp', head: 'ce_1', title: 'Done', created_ns: 10_000_000_000, parent_session: 's_root', spawn_event: 'e_1', agent: 'explore' },
+          events: [{ id: 'ce_1', parent_id: '', ts_ns: 20_000_000_000, kind: 'assistant', plugin_id: '', tokens_in: 0, tokens_out: 0, tainted: false, payload: { content: [] } }],
+        },
+      ],
+    });
+    await bridge.handleSubagentUpdate('s_root', {
+      sessionId: 's_hist_child',
+      state: { state: 'idle' },
+    });
+    const list = bridge.listTasks('s_root');
+    expect(list[0]?.endedAtEpochSeconds).toBe(20);
+  });
 });

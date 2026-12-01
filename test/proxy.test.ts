@@ -198,11 +198,18 @@ describe('OiAcpProxy end-to-end regressions', () => {
         (n) => n.method === '$/cancel_request' && n.params?.requestId === withdrawnPermReq.id
       );
       expect(cancelNotif).toBeTruthy();
-      const lastActivity = h.notifications
-        .filter((n) => n.method === LODY_EXTENSION_METHODS.sessionActivityUpdate)
-        .pop();
-      expect(lastActivity?.params.state).toBe('idle');
+      expect(
+        h.notifications.filter((n) => n.method === LODY_EXTENSION_METHODS.sessionActivityUpdate)
+      ).toHaveLength(0);
       h.autoApprove = true;
+
+      // Verify fork validates absolute cwd and maps unknown session to -32002
+      await expect(
+        h.call('session/fork', { sessionId: sid, cwd: 'relative/path' })
+      ).rejects.toMatchObject({ code: -32602 });
+      await expect(
+        h.call('session/fork', { sessionId: 's_does_not_exist', cwd: '/tmp/fork-missing' })
+      ).rejects.toMatchObject({ code: -32002 });
 
       // Verify double fork succeeds under strict SQLite FK + ORDER BY id enforcement
       const forked1 = await h.call('session/fork', { sessionId: sid, cwd: '/tmp/fork-1' });

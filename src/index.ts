@@ -14,7 +14,6 @@ export * from './usage.js';
 export * from './fork.js';
 export * from './history.js';
 export * from './subagents.js';
-export * from './activity.js';
 export * from './types.js';
 
 export interface ParsedCliArgs {
@@ -137,6 +136,7 @@ async function main(): Promise<void> {
   const proxy = new OiAcpProxy({
     oiPath: parsed.oiPath,
     oiArgs: parsed.oiArgs,
+    cwd: process.cwd(),
     onFatal: (err) => {
       process.stderr.write(`${ADAPTER_NAME}: ${err.message}\n`);
       process.exit(1);

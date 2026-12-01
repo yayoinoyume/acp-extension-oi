@@ -20,6 +20,7 @@ const MAX_CONFIG_FILE_BYTES = 16 * 1024 * 1024;
 // Built-in oi providers that authenticate via standard env vars (egoist/oi/src/catalog.zig)
 const ENV_KEY_TO_PROVIDER: ReadonlyArray<readonly [envKey: string, provider: string]> = [
   ['ANTHROPIC_API_KEY', 'anthropic'],
+  ['ANTHROPIC_AUTH_TOKEN', 'anthropic'],
   ['OPENAI_API_KEY', 'openai'],
   ['GEMINI_API_KEY', 'google'],
   ['GOOGLE_API_KEY', 'google'],
@@ -443,6 +444,29 @@ export function buildModelCapabilitiesMeta(
 }
 
 /**
+ * Clamps a configured effort value to the active model's allowed ladder matching
+ * `egoist/oi/src/catalog.zig:147-169`: exact match, else highest allowed effort
+ * `<= want`, else the lowest allowed effort.
+ */
+function clampEffortToAllowed(want: string, allowedEfforts: readonly string[]): string {
+  if (allowedEfforts.includes(want)) return want;
+  const wantRank = OI_EFFORT_LEVELS.indexOf(want as (typeof OI_EFFORT_LEVELS)[number]);
+  if (wantRank >= 0) {
+    let best = '';
+    let bestRank = -1;
+    for (const effort of allowedEfforts) {
+      const rank = OI_EFFORT_LEVELS.indexOf(effort as (typeof OI_EFFORT_LEVELS)[number]);
+      if (rank >= 0 && rank <= wantRank && rank > bestRank) {
+        best = effort;
+        bestRank = rank;
+      }
+    }
+    if (best) return best;
+  }
+  return allowedEfforts[0]!;
+}
+
+/**
  * Merges the filtered `_oi/models` catalog into `configOptions` AND aligns the
  * `effort` and `fast` options with the active model's real controls when known
  * (matching `claude`/`codex` adapter conventions).
@@ -512,7 +536,7 @@ export function mergeModelConfigOptions(
         (entry) => isRecord(entry) && typeof entry['value'] === 'string' && allowed.has(entry['value'])
       );
       const currentVal = typeof opt['currentValue'] === 'string' ? opt['currentValue'] : '';
-      const nextCurrent = allowed.has(currentVal) ? currentVal : activeControl.effortValues[0]!;
+      const nextCurrent = clampEffortToAllowed(currentVal, activeControl.effortValues);
       out.push({
         ...opt,
         currentValue: nextCurrent,

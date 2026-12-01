@@ -21,7 +21,6 @@ User-installed `oi rpc` (OI_NO_UPDATE=1)
 - **Per-model token & cost accounting (`usage` v1)**: Uses `SessionUsageAccumulator` keyed by native `oi` event IDs with baseline seeding on `session/load`/`resume` so history replay never double-counts.
 - **Lossless session fork & `forkAtTurn` (`session/fork`)**: Exports via `_oi/checkpoint/export`, optionally prunes to `oi-event:<id>`, deterministically remaps all session/event IDs to prevent SQLite `PRIMARY KEY` collisions, imports via `_oi/checkpoint/import`, and resumes the forked session.
 - **Read-only history read (`_lody/session/history/read`)**: Replays the active branch without activating a live session or acquiring writer locks.
-- **Session activity (`_lody/session/activity_update`)**: Reports `idle` / `running` / `requires_action` and live background subagent counts.
 - **Safe process lifecycle**: Injects `OI_NO_UPDATE=1`, keeps `stdout` strictly JSON-RPC, forwards diagnostics to `stderr`, and cleanly reaps child process groups on EOF or signal.
 
 ## Quick Start
@@ -52,4 +51,4 @@ OI_PATH=/path/to/oi npm run contract
 
 ## Explicit Exclusions
 
-Capabilities not natively supported by `egoist/oi` are intentionally unadvertised: `plan_mode`, `steering`, `goal`, `elicitation`, `promptSuggestions`, `mcpApps`, `sessionArchive`, `session/delete`, `tasks.scheduled`, `systemPrompt`, and `additionalDirectories`.
+Capabilities not natively supported by `egoist/oi` are intentionally unadvertised: `plan_mode`, `steering`, `goal`, `elicitation`, `promptSuggestions`, `mcpApps`, `sessionArchive`, `sessionActivity`, `session/delete`, `tasks.scheduled`, `systemPrompt`, and `additionalDirectories`.

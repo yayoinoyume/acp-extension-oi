@@ -150,7 +150,7 @@ describe.skipIf(!MODEL)('oi ACP adapter under Lody client contract', () => {
       expect(caps._meta.lody.sessionTitle.version).toBe(1);
       expect(caps._meta.lody.usage.version).toBe(1);
       expect(caps._meta.lody.sessionHistory.version).toBe(1);
-      expect(caps._meta.lody.sessionActivity.version).toBe(1);
+      expect(caps._meta.lody.sessionActivity).toBeUndefined();
       expect(caps._meta.lody.subagents.list).toBe(true);
 
       const created: any = await h.connection.newSession({
@@ -225,10 +225,6 @@ describe.skipIf(!MODEL)('oi ACP adapter under Lody client contract', () => {
       expect(Object.keys(lastUsage.modelUsage)).toContain(MODEL);
       expect(lastUsage.usage.inputTokens).toBeGreaterThanOrEqual(0);
       expect(lastUsage.usage.outputTokens).toBeGreaterThan(0);
-
-      const activity = h.lodyEvents('_lody/session/activity_update');
-      expect(activity.some((a: any) => a.state === 'running')).toBe(true);
-      expect(activity.some((a: any) => a.state === 'idle')).toBe(true);
 
       // ---- config switching ----
       const switched: any = await h.connection.setSessionConfigOption({
@@ -353,8 +349,6 @@ describe.skipIf(!MODEL)('oi ACP adapter under Lody client contract', () => {
       expect(Array.isArray(list.tasks)).toBe(true);
       expect(list.tasks.length).toBeGreaterThan(0);
 
-      const activity = h.lodyEvents('_lody/session/activity_update');
-      expect(activity.some((a: any) => a.backgroundTaskCount > 0)).toBe(true);
       expect(h.violations, h.violations.join('\n')).toEqual([]);
     } finally {
       await h.close();
@@ -403,9 +397,6 @@ describe.skipIf(!MODEL)('oi ACP adapter under Lody client contract', () => {
       expect(
         up.some((u) => u.update.sessionUpdate === 'tool_call_update' && u.update.status === 'completed')
       ).toBe(true);
-      expect(h.lodyEvents('_lody/session/activity_update').some((a: any) => a.state === 'requires_action')).toBe(
-        true
-      );
       expect(h.violations, h.violations.join('\n')).toEqual([]);
     } finally {
       await h.close();

@@ -21,9 +21,25 @@ const rl = readline.createInterface({ input: child.stdout });
 const pending = new Map();
 let nextId = 1;
 
+function rejectAll(err) {
+  for (const { reject } of pending.values()) reject(err);
+  pending.clear();
+}
+
+child.once('error', (err) => rejectAll(err));
+child.once('exit', (code, signal) => {
+  rejectAll(new Error(`adapter exited early (code=${code}, signal=${signal})`));
+});
+
 rl.on('line', (line) => {
   if (!line.trim()) return;
-  const msg = JSON.parse(line);
+  let msg;
+  try {
+    msg = JSON.parse(line);
+  } catch (err) {
+    rejectAll(err);
+    return;
+  }
   if (msg.id && pending.has(String(msg.id))) {
     const { resolve, reject } = pending.get(String(msg.id));
     pending.delete(String(msg.id));
@@ -40,21 +56,32 @@ function call(method, params) {
   });
 }
 
-const init = await call('initialize', {
-  protocolVersion: 1,
-  clientCapabilities: { _meta: { lody: { subagentEvents: { version: 1 } } } },
-});
-if (init.protocolVersion !== 1) throw new Error('Expected protocolVersion 1');
+try {
+  const init = await call('initialize', {
+    protocolVersion: 1,
+    clientCapabilities: { _meta: { lody: { subagentEvents: { version: 1 } } } },
+  });
+  if (init.protocolVersion !== 1) throw new Error('Expected protocolVersion 1');
 
-const sess = await call('session/new', { cwd: '/tmp', mcpServers: [] });
-const res = await call('session/prompt', {
-  sessionId: sess.sessionId,
-  prompt: [{ type: 'text', text: 'smoke hello' }],
-});
-if (res.stopReason !== 'end_turn') throw new Error(`Unexpected stopReason: ${res.stopReason}`);
+  const sess = await call('session/new', { cwd: '/tmp', mcpServers: [] });
+  const res = await call('session/prompt', {
+    sessionId: sess.sessionId,
+    prompt: [{ type: 'text', text: 'smoke hello' }],
+  });
+  if (res.stopReason !== 'end_turn') throw new Error(`Unexpected stopReason: ${res.stopReason}`);
 
-child.stdin.end();
-const exitCode = await new Promise((resolve) => child.once('exit', (code) => resolve(code)));
-if (exitCode !== 0) throw new Error(`Expected clean exit 0, got ${exitCode}`);
+  child.stdin.end();
+  const exitCode =
+    child.exitCode !== null
+      ? child.exitCode
+      : await new Promise((resolve) => child.once('exit', (code) => resolve(code)));
+  if (exitCode !== 0) throw new Error(`Expected clean exit 0, got ${exitCode}`);
 
-console.log('smoke: OK');
+  console.log('smoke: OK');
+} finally {
+  rl.close();
+  if (child.exitCode === null && child.signalCode === null) {
+    child.stdin.end();
+    child.kill('SIGTERM');
+  }
+}

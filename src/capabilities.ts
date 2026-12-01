@@ -1,4 +1,7 @@
-import type { LodyExtensionCapabilities } from 'acp-extension-core';
+import {
+  supportsLodySubagentEvents,
+  type LodyExtensionCapabilities,
+} from 'acp-extension-core';
 import { isRecord } from './types.js';
 
 export const ADAPTER_NAME = 'acp-extension-oi';
@@ -20,28 +23,20 @@ export const UPSTREAM_CLIENT_CAPABILITIES = {
 
 export interface NegotiatedClientCapabilities {
   subagentEvents: boolean;
-  notices: boolean;
 }
 
 export function parseClientCapabilities(params: unknown): NegotiatedClientCapabilities {
-  if (!isRecord(params) || !isRecord(params['clientCapabilities'])) {
-    return { subagentEvents: false, notices: false };
-  }
-  const caps = params['clientCapabilities'];
-  const meta = isRecord(caps['_meta']) ? caps['_meta'] : undefined;
-  const lody = meta && isRecord(meta['lody']) ? meta['lody'] : undefined;
-  const subagentEvents =
-    !!lody && isRecord(lody['subagentEvents']) && lody['subagentEvents']['version'] === 1;
-  const session = isRecord(caps['session']) ? caps['session'] : undefined;
-  const notices = !!session && isRecord(session['notices']);
-  return { subagentEvents, notices };
+  const clientCapabilities = isRecord(params) ? params['clientCapabilities'] : undefined;
+  return {
+    subagentEvents: supportsLodySubagentEvents(clientCapabilities),
+  };
 }
 
 /**
  * Lody Core v0.4.0 capabilities actually implemented and verified by acp-extension-oi.
  * Explicitly excludes unsupported capabilities: plan_mode, steering, goal,
- * elicitation, promptSuggestions, mcpApps, sessionArchive, tasks.scheduled,
- * systemPrompt, additionalDirectories.
+ * elicitation, promptSuggestions, mcpApps, sessionArchive, sessionActivity,
+ * tasks.scheduled, systemPrompt, additionalDirectories.
  */
 export function buildLodyExtensionCapabilities(): LodyExtensionCapabilities {
   return {
@@ -56,7 +51,6 @@ export function buildLodyExtensionCapabilities(): LodyExtensionCapabilities {
     usage: { version: 1 },
     forkAtTurn: { version: 1 },
     sessionHistory: { version: 1 },
-    sessionActivity: { version: 1 },
   };
 }
 

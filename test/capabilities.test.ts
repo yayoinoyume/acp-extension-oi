@@ -14,9 +14,9 @@ describe('capabilities', () => {
     expect(lody.usage).toEqual({ version: 1 });
     expect(lody.forkAtTurn).toEqual({ version: 1 });
     expect(lody.sessionHistory).toEqual({ version: 1 });
-    expect(lody.sessionActivity).toEqual({ version: 1 });
 
     // Strict exclusions
+    expect(lody.sessionActivity).toBeUndefined();
     expect(lody.steering).toBeUndefined();
     expect(lody.goal).toBeUndefined();
     expect(lody.promptSuggestions).toBeUndefined();
@@ -37,15 +37,14 @@ describe('capabilities', () => {
     expect(caps['sessionCapabilities']).toEqual({ list: {}, resume: {}, close: {}, fork: {} });
   });
 
-  it('parses bilateral client capabilities accurately', () => {
-    expect(parseClientCapabilities({})).toEqual({ subagentEvents: false, notices: false });
+  it('parses bilateral client capabilities via acp-extension-core', () => {
+    expect(parseClientCapabilities({})).toEqual({ subagentEvents: false });
     expect(
       parseClientCapabilities({
         clientCapabilities: {
-          session: { notices: {} },
           _meta: { lody: { subagentEvents: { version: 1 } } },
         },
       })
-    ).toEqual({ subagentEvents: true, notices: true });
+    ).toEqual({ subagentEvents: true });
   });
 });

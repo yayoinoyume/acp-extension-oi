@@ -148,6 +148,10 @@ export class SubagentBridge {
     this.subagentEventsEnabled = enabled;
   }
 
+  isSubagentEventsEnabled(): boolean {
+    return this.subagentEventsEnabled;
+  }
+
   private getOrCreateEmitter(rootSessionId: string): LodySubagentEmitter {
     let emitter = this.emitters.get(rootSessionId);
     if (!emitter) {
@@ -246,7 +250,7 @@ export class SubagentBridge {
         description: title || description || 'Subagent task',
         startedAtEpochSeconds: startedAt,
         support: {
-          stream: ['text', 'thought', 'tool'],
+          stream: ['text', 'thought', 'tool', 'plan'],
           progress: true,
           outputRead: 'none',
           cancel: true,
@@ -281,8 +285,9 @@ export class SubagentBridge {
 
     const tracked = this.byChildId.get(childSessionId);
     const { state, taskStatus } = mapStopReasonToState(stopReason);
-    const endedAt = nowEpochSeconds();
+    const endedAt = tracked?.endedAtEpochSeconds ?? nowEpochSeconds();
 
+    this.cachedChildToolCalls.delete(childSessionId);
     if (tracked) {
       tracked.status = taskStatus;
       tracked.endedAtEpochSeconds = endedAt;
@@ -444,7 +449,7 @@ export class SubagentBridge {
     const toolCall = isRecord(params['toolCall']) ? params['toolCall'] : {};
     const origToolCallId =
       typeof toolCall['toolCallId'] === 'string' ? toolCall['toolCallId'] : `perm-${upstreamId}`;
-    const rewrittenToolCallId = `sub:${tracked.runId}:${origToolCallId}`;
+    const rewrittenToolCallId = `subagent:${encodeURIComponent(tracked.runId)}:${encodeURIComponent(origToolCallId)}`;
     const allowOptionIds = extractAllowOptionIds(params['options']);
 
     const cached = this.cachedChildToolCalls.get(childSessionId)?.get(origToolCallId);
@@ -466,7 +471,9 @@ export class SubagentBridge {
       allowOptionIds,
     });
 
-    const meta = withSubagentPermissionMeta(undefined, tracked.runId, origToolCallId);
+    const subagentMeta = this.subagentEventsEnabled
+      ? withSubagentPermissionMeta(undefined, tracked.runId, origToolCallId)
+      : undefined;
 
     const pendingToolCallUpdate: Record<string, unknown> = {
       sessionUpdate: 'tool_call',
@@ -478,7 +485,7 @@ export class SubagentBridge {
       kind: cached?.kind || (typeof toolCall['kind'] === 'string' ? toolCall['kind'] : 'other'),
       status: 'pending',
       ...cachedFields,
-      _meta: meta,
+      ...(subagentMeta ? { _meta: subagentMeta } : {}),
     };
 
     const rewrittenParams: Record<string, unknown> = {
@@ -492,7 +499,9 @@ export class SubagentBridge {
         ...(cached?.kind ? { kind: cached.kind } : {}),
         ...cachedFields,
       },
-      _meta: withSubagentPermissionMeta(params['_meta'], tracked.runId, origToolCallId),
+      ...(this.subagentEventsEnabled
+        ? { _meta: withSubagentPermissionMeta(params['_meta'], tracked.runId, origToolCallId) }
+        : {}),
     };
 
     return {

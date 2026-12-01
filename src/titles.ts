@@ -1,4 +1,6 @@
-export type LodyTitleSource = 'explicit' | 'generated' | 'fallback' | 'unset';
+import type { LodySessionMeta } from 'acp-extension-core';
+
+export type LodyTitleSource = NonNullable<LodySessionMeta['titleSource']>;
 
 const MAX_PLACEHOLDER_BYTES = 80;
 
@@ -20,7 +22,6 @@ export function computeOiPlaceholderTitle(text: string): string {
 interface SessionTitleState {
   firstPromptPlaceholder: string | null;
   emittedCount: number;
-  lastTitle: string;
 }
 
 export class TitleTracker {
@@ -36,7 +37,6 @@ export class TitleTracker {
     this.sessions.set(sessionId, {
       firstPromptPlaceholder: null,
       emittedCount: 1,
-      lastTitle: trimmed,
     });
   }
 
@@ -48,7 +48,6 @@ export class TitleTracker {
     this.sessions.set(sessionId, {
       firstPromptPlaceholder: placeholder,
       emittedCount: existing?.emittedCount ?? 0,
-      lastTitle: existing?.lastTitle ?? '',
     });
   }
 
@@ -58,7 +57,7 @@ export class TitleTracker {
 
     let state = this.sessions.get(sessionId);
     if (!state) {
-      state = { firstPromptPlaceholder: null, emittedCount: 0, lastTitle: '' };
+      state = { firstPromptPlaceholder: null, emittedCount: 0 };
       this.sessions.set(sessionId, state);
     }
 
@@ -74,7 +73,6 @@ export class TitleTracker {
     }
 
     state.emittedCount += 1;
-    state.lastTitle = trimmed;
     return { title: trimmed, titleSource };
   }
 
