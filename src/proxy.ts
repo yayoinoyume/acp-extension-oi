@@ -16,13 +16,15 @@ import {
 } from './fork.js';
 import { buildHistoryReplayUpdates, getTurnEndAssistantEvents } from './history.js';
 import {
-  buildModelControlMeta,
+  buildModelCapabilitiesMeta,
+  extractCurrentModeId,
   extractCurrentModelId,
   filterModelsByProvider,
-  loadOiModelControls,
+  loadOiConfigState,
   mergeModelConfigOptions,
   parseSessionConfigMeta,
   resolveModelProviderFilter,
+  type OiModelControls,
 } from './models-config.js';
 import { OiRpcProcess, type OiProcessOptions } from './oi-process.js';
 import {
@@ -104,7 +106,8 @@ export class OiAcpProxy {
   private readonly pendingDownstreamRequests = new Map<string, PendingDownstreamPermission>();
   private readonly upstreamPermIdToDownstreamId = new Map<string, string>();
   private readonly inflightDownstreamToUpstreamId = new Map<string, string>();
-  private readonly usageSyncInFlight = new Set<string>();
+  private readonly usageSyncInFlight = new Map<string, Promise<void>>();
+  private readonly usageSyncPending = new Set<string>();
   private readonly loadReplayTurnMaps = new Map<string, { byKey: Map<string, string>; emitted: Set<string> }>();
 
   private catalogModels: OiModelInfo[] = [];
@@ -114,9 +117,8 @@ export class OiAcpProxy {
   private fatalInProgress = false;
   private initialized = false;
   private initPromise: Promise<unknown> | null = null;
-  private clientNoticesEnabled = false;
   private readonly modelProviderFilter: Set<string>;
-  private readonly modelControls: ReturnType<typeof loadOiModelControls>;
+  private readonly modelControls: Map<string, OiModelControls>;
   private upstreamQueue: Promise<void> = Promise.resolve();
 
   constructor(options: OiAcpProxyOptions = {}) {
@@ -128,8 +130,12 @@ export class OiAcpProxy {
     this.upstream = new OiRpcProcess(options);
     this.dbPath = resolveOiDbPath(options.oiArgs, options.env, options.cwd);
     const env = options.env ?? process.env;
-    this.modelProviderFilter = resolveModelProviderFilter(env['OI_MODEL_PROVIDERS'], env);
-    this.modelControls = loadOiModelControls(env);
+    const oiConfig = loadOiConfigState(env, options.cwd);
+    this.modelProviderFilter = resolveModelProviderFilter(
+      env['OI_MODEL_PROVIDERS'],
+      oiConfig.configuredProviders,
+    );
+    this.modelControls = oiConfig.modelControls;
     this.subagents = new SubagentBridge((method, event) => this.sendNotification(method, event));
     this.usage = new UsageTracker((method, update) => this.sendNotification(method, update));
     this.activity = new ActivityTracker((method, update) => this.sendNotification(method, update));
@@ -281,7 +287,7 @@ export class OiAcpProxy {
         await this.handleDownstreamNotification(method, params);
       } catch (err) {
         process.stderr.write(
-          `acp-extension-oi notification error (${method}): ${(err as Error).message}\n`
+          `acp-extension-oi notification error (${method}): ${err instanceof Error ? err.message : String(err)}\n`
         );
       }
       return;
@@ -418,15 +424,15 @@ export class OiAcpProxy {
       case 'session/resume':
         return this.handleSessionResume(downstreamId, params);
       case 'session/fork':
-        return this.handleSessionFork(params);
+        return this.handleSessionFork(downstreamId, params);
       case 'session/list':
         return this.callUpstreamTracked(downstreamId, 'session/list', params);
       case 'session/close':
-        return this.handleSessionClose(params);
+        return this.handleSessionClose(downstreamId, params);
       case 'session/prompt':
         return this.handleSessionPrompt(downstreamId, params);
       case 'session/set_config_option':
-        return this.handleSetConfigOption(params);
+        return this.handleSetConfigOption(downstreamId, params);
       case 'session/set_mode':
         return this.callUpstreamTracked(downstreamId, 'session/set_mode', params);
       case LODY_EXTENSION_METHODS.sessionHistoryRead:
@@ -436,9 +442,6 @@ export class OiAcpProxy {
       case LODY_EXTENSION_METHODS.subagentsCancel:
         return this.handleSubagentsCancel(params);
       default:
-        if (method.startsWith('_oi/')) {
-          return this.callUpstreamTracked(downstreamId, method, params);
-        }
         throw new RpcError(JSON_RPC_ERROR_CODES.METHOD_NOT_FOUND, `method not found: ${method}`);
     }
   }
@@ -466,7 +469,6 @@ export class OiAcpProxy {
 
     const negotiated = parseClientCapabilities(params);
     this.subagents.setSubagentEventsEnabled(negotiated.subagentEvents);
-    this.clientNoticesEnabled = negotiated.notices;
 
     const upstreamResult = await this.upstream.call('initialize', {
       protocolVersion: 1,
@@ -492,18 +494,26 @@ export class OiAcpProxy {
   }
 
   private enrichSessionResponse(raw: Record<string, unknown>): Record<string, unknown> {
-    const mergedConfigOptions = mergeModelConfigOptions(raw['configOptions'], this.catalogModels);
+    const mergedConfigOptions = mergeModelConfigOptions(
+      raw['configOptions'],
+      this.catalogModels,
+      this.modelControls,
+    );
     const currentModelId = extractCurrentModelId(mergedConfigOptions);
-    const controlMeta = buildModelControlMeta(this.catalogModels, this.modelControls, currentModelId);
+    const modelCapabilities = buildModelCapabilitiesMeta(
+      this.catalogModels,
+      this.modelControls,
+      currentModelId,
+    );
 
-    return {
+    const enriched: Record<string, unknown> = {
       ...raw,
       configOptions: mergedConfigOptions,
-      _meta: mergeLodyMeta(raw['_meta'], {
-        modelReasoningEfforts: controlMeta.modelReasoningEfforts,
-        modelCapabilities: controlMeta.modelCapabilities,
-      }),
     };
+    if (modelCapabilities) {
+      enriched['_meta'] = mergeLodyMeta(raw['_meta'], { modelCapabilities });
+    }
+    return enriched;
   }
 
   private async applyStartupSessionConfig(
@@ -527,7 +537,8 @@ export class OiAcpProxy {
         latestConfigOptions = res['configOptions'];
       }
       if (configId === 'mode' && isRecord(latestModes)) {
-        latestModes = { ...latestModes, currentModeId: value };
+        const normalizedMode = extractCurrentModeId(latestConfigOptions) ?? value;
+        latestModes = { ...latestModes, currentModeId: normalizedMode };
       }
     };
 
@@ -631,6 +642,8 @@ export class OiAcpProxy {
       try {
         preDoc = await this.exportCheckpoint(sessionId);
         this.loadReplayTurnMaps.set(sessionId, this.buildLoadReplayTurnMap(preDoc));
+        // Seed historical subagents BEFORE upstream replay emits tool_result {type:"session"}
+        this.subagents.seedFromCheckpoint(sessionId, preDoc);
       } catch {
         // Proceed with upstream session/load (which will return -32002 if unknown)
       }
@@ -643,13 +656,25 @@ export class OiAcpProxy {
         'session/load',
         this.stripMetaForUpstream(params)
       )) as Record<string, unknown>;
-      // Drain queued replay notifications before clearing the replay map
       await this.upstreamQueue;
+    } catch (err) {
+      if (sessionId) this.subagents.clearSession(sessionId);
+      throw err;
     } finally {
       if (sessionId) this.loadReplayTurnMaps.delete(sessionId);
     }
 
-    const configured = await this.applyStartupSessionConfig(sessionId, params, raw);
+    let configured: Record<string, unknown>;
+    try {
+      configured = await this.applyStartupSessionConfig(sessionId, params, raw);
+    } catch (err) {
+      if (sessionId) {
+        this.subagents.clearSession(sessionId);
+        await this.upstream.call('session/close', { sessionId }).catch(() => undefined);
+      }
+      throw err;
+    }
+
     const enriched = this.enrichSessionResponse(configured);
     const currentModelId = extractCurrentModelId(enriched['configOptions']) ?? '';
 
@@ -658,7 +683,7 @@ export class OiAcpProxy {
       if (preDoc) {
         this.seedSessionFromDocument(sessionId, preDoc);
       } else {
-        await this.seedRestoredSessionState(sessionId, false);
+        await this.seedRestoredSessionState(sessionId);
       }
     }
     return enriched;
@@ -670,24 +695,54 @@ export class OiAcpProxy {
       isRecord(params) && typeof params['sessionId'] === 'string' ? params['sessionId'] : '';
     const cwd = isRecord(params) && typeof params['cwd'] === 'string' ? params['cwd'] : '';
 
-    const raw = (await this.callUpstreamTracked(
-      downstreamId,
-      'session/resume',
-      this.stripMetaForUpstream(params)
-    )) as Record<string, unknown>;
+    let preDoc: OiCheckpointDocument | undefined;
+    if (sessionId) {
+      try {
+        preDoc = await this.exportCheckpoint(sessionId);
+        this.subagents.seedFromCheckpoint(sessionId, preDoc);
+      } catch {
+        // Proceed with upstream session/resume
+      }
+    }
 
-    const configured = await this.applyStartupSessionConfig(sessionId, params, raw);
+    let raw: Record<string, unknown>;
+    try {
+      raw = (await this.callUpstreamTracked(
+        downstreamId,
+        'session/resume',
+        this.stripMetaForUpstream(params)
+      )) as Record<string, unknown>;
+    } catch (err) {
+      if (sessionId) this.subagents.clearSession(sessionId);
+      throw err;
+    }
+
+    let configured: Record<string, unknown>;
+    try {
+      configured = await this.applyStartupSessionConfig(sessionId, params, raw);
+    } catch (err) {
+      if (sessionId) {
+        this.subagents.clearSession(sessionId);
+        await this.upstream.call('session/close', { sessionId }).catch(() => undefined);
+      }
+      throw err;
+    }
+
     const enriched = this.enrichSessionResponse(configured);
     const currentModelId = extractCurrentModelId(enriched['configOptions']) ?? '';
 
     if (sessionId) {
       this.sessions.set(sessionId, { sessionId, currentModelId, cwd });
-      await this.seedRestoredSessionState(sessionId, false);
+      if (preDoc) {
+        this.seedSessionFromDocument(sessionId, preDoc);
+      } else {
+        await this.seedRestoredSessionState(sessionId);
+      }
     }
     return enriched;
   }
 
-  private async handleSessionFork(params: unknown): Promise<unknown> {
+  private async handleSessionFork(downstreamId: JsonRpcId, params: unknown): Promise<unknown> {
     parseSessionConfigMeta(params);
     const targetEventId = parseForkAtTurnId(params);
 
@@ -709,11 +764,12 @@ export class OiAcpProxy {
       cwd,
     });
 
-    await this.upstream.call('_oi/checkpoint/import', {
+    await this.callUpstreamTracked(downstreamId, '_oi/checkpoint/import', {
       checkpoint: document,
       cwd,
     });
 
+    let resumedUpstream = false;
     try {
       const resumeParams: Record<string, unknown> = {
         sessionId: forkedSessionId,
@@ -724,6 +780,7 @@ export class OiAcpProxy {
         string,
         unknown
       >;
+      resumedUpstream = true;
       const configured = await this.applyStartupSessionConfig(forkedSessionId, params, raw);
       const enriched = this.enrichSessionResponse({ ...configured, sessionId: forkedSessionId });
       const currentModelId = extractCurrentModelId(enriched['configOptions']) ?? '';
@@ -731,6 +788,10 @@ export class OiAcpProxy {
       this.seedSessionFromDocument(forkedSessionId, document);
       return enriched;
     } catch (err) {
+      if (resumedUpstream) {
+        this.subagents.clearSession(forkedSessionId);
+        await this.upstream.call('session/close', { sessionId: forkedSessionId }).catch(() => undefined);
+      }
       const msg = err instanceof Error ? err.message : String(err);
       throw new RpcError(
         err instanceof RpcError ? err.code : JSON_RPC_ERROR_CODES.INTERNAL_ERROR,
@@ -740,10 +801,10 @@ export class OiAcpProxy {
     }
   }
 
-  private async handleSessionClose(params: unknown): Promise<unknown> {
+  private async handleSessionClose(downstreamId: JsonRpcId, params: unknown): Promise<unknown> {
     const sessionId =
       isRecord(params) && typeof params['sessionId'] === 'string' ? params['sessionId'] : '';
-    const res = await this.upstream.call('session/close', params);
+    const res = await this.callUpstreamTracked(downstreamId, 'session/close', params);
     if (sessionId) {
       this.sessions.delete(sessionId);
       this.subagents.clearSession(sessionId);
@@ -795,12 +856,17 @@ export class OiAcpProxy {
     }
   }
 
-  private async handleSetConfigOption(params: unknown): Promise<unknown> {
-    const raw = (await this.upstream.call('session/set_config_option', params)) as Record<
-      string,
-      unknown
-    >;
-    const merged = mergeModelConfigOptions(raw['configOptions'], this.catalogModels);
+  private async handleSetConfigOption(downstreamId: JsonRpcId, params: unknown): Promise<unknown> {
+    const raw = (await this.callUpstreamTracked(
+      downstreamId,
+      'session/set_config_option',
+      params
+    )) as Record<string, unknown>;
+    const merged = mergeModelConfigOptions(
+      raw['configOptions'],
+      this.catalogModels,
+      this.modelControls
+    );
     const sessionId =
       isRecord(params) && typeof params['sessionId'] === 'string' ? params['sessionId'] : '';
     const currentModelId = extractCurrentModelId(merged);
@@ -885,60 +951,65 @@ export class OiAcpProxy {
     }
   }
 
-  private async seedRestoredSessionState(
-    sessionId: string,
-    emitLoadedTurnId: boolean
-  ): Promise<void> {
+  private async seedRestoredSessionState(sessionId: string): Promise<void> {
     try {
       const doc = await this.exportCheckpoint(sessionId);
       this.seedSessionFromDocument(sessionId, doc);
-      if (emitLoadedTurnId) {
-        const latestEventId = findLatestTurnEventId(doc);
-        if (latestEventId) {
-          this.sendNotification('session/update', {
-            sessionId,
-            update: {
-              sessionUpdate: 'session_info_update',
-              _meta: { lody: { turnId: formatTurnId(latestEventId) } },
-            },
-          });
-        }
-      }
     } catch {
       // Best-effort restore metadata seeding
     }
   }
 
   private async syncPostTurnMetadata(sessionId: string): Promise<void> {
-    if (this.usageSyncInFlight.has(sessionId)) return;
-    this.usageSyncInFlight.add(sessionId);
-    try {
-      const fallbackModel = this.sessions.get(sessionId)?.currentModelId ?? '';
-      const sqliteResult = await tryReadUsageEventsFromSqlite(this.dbPath, sessionId);
-      let latestEventId: string | undefined;
-      if (sqliteResult) {
-        this.usage.syncFromEvents(sessionId, sqliteResult.events, fallbackModel);
-        latestEventId = sqliteResult.headEventId;
-      } else {
-        const doc = await this.exportCheckpoint(sessionId);
-        this.usage.syncFromCheckpoint(sessionId, doc, fallbackModel);
-        latestEventId = findLatestTurnEventId(doc);
-      }
-
-      if (latestEventId) {
-        this.sendNotification('session/update', {
-          sessionId,
-          update: {
-            sessionUpdate: 'session_info_update',
-            _meta: { lody: { turnId: formatTurnId(latestEventId) } },
-          },
-        });
-      }
-    } catch {
-      // Never fail a settled turn due to optional telemetry sync
-    } finally {
-      this.usageSyncInFlight.delete(sessionId);
+    const existing = this.usageSyncInFlight.get(sessionId);
+    if (existing) {
+      this.usageSyncPending.add(sessionId);
+      await existing;
+      // Wait for any follow-up pass spawned when the first pass finished
+      const followUp = this.usageSyncInFlight.get(sessionId);
+      if (followUp) await followUp;
+      return;
     }
+
+    const run = (async () => {
+      try {
+        do {
+          this.usageSyncPending.delete(sessionId);
+          if (this.closed || !this.sessions.has(sessionId)) break;
+          const fallbackModel = this.sessions.get(sessionId)?.currentModelId ?? '';
+          const sqliteResult = await tryReadUsageEventsFromSqlite(this.dbPath, sessionId);
+          if (this.closed || !this.sessions.has(sessionId)) break;
+          let latestEventId: string | undefined;
+          if (sqliteResult) {
+            this.usage.syncFromEvents(sessionId, sqliteResult.events, fallbackModel);
+            latestEventId = sqliteResult.headEventId;
+          } else {
+            const doc = await this.exportCheckpoint(sessionId);
+            if (this.closed || !this.sessions.has(sessionId)) break;
+            this.usage.syncFromCheckpoint(sessionId, doc, fallbackModel);
+            latestEventId = findLatestTurnEventId(doc);
+          }
+
+          if (latestEventId && !this.closed && this.sessions.has(sessionId)) {
+            this.sendNotification('session/update', {
+              sessionId,
+              update: {
+                sessionUpdate: 'session_info_update',
+                _meta: { lody: { turnId: formatTurnId(latestEventId) } },
+              },
+            });
+          }
+        } while (this.usageSyncPending.has(sessionId) && !this.closed);
+      } catch {
+        // Never fail a settled turn due to optional telemetry sync
+      } finally {
+        this.usageSyncInFlight.delete(sessionId);
+        this.usageSyncPending.delete(sessionId);
+      }
+    })();
+
+    this.usageSyncInFlight.set(sessionId, run);
+    await run;
   }
 
   private handleUpstreamCancelRequest(params: unknown): void {
@@ -1045,20 +1116,28 @@ export class OiAcpProxy {
       });
       this.sendNotification('session/update', {
         sessionId,
-        update: this.clientNoticesEnabled
-          ? { ...update, _meta: noticeMeta }
-          : { sessionUpdate: 'session_info_update', _meta: noticeMeta },
+        update: { sessionUpdate: 'session_info_update', _meta: noticeMeta },
       });
       return;
     }
 
-    // 5. Config option updates -> keep full multi-provider model list intact
+    // 5. Config option updates -> keep full multi-provider model list & active model controls in sync
     if (kind === 'config_option_update' && Array.isArray(update['configOptions'])) {
+      const merged = mergeModelConfigOptions(
+        update['configOptions'],
+        this.catalogModels,
+        this.modelControls
+      );
+      const currentModelId = extractCurrentModelId(merged);
+      if (currentModelId) {
+        const sess = this.sessions.get(sessionId);
+        if (sess) sess.currentModelId = currentModelId;
+      }
       this.sendNotification('session/update', {
         sessionId,
         update: {
           ...update,
-          configOptions: mergeModelConfigOptions(update['configOptions'], this.catalogModels),
+          configOptions: merged,
         },
       });
       return;

@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { accessSync, constants } from 'node:fs';
+import { accessSync, constants, statSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 import {
   JSON_RPC_ERROR_CODES,
@@ -27,12 +27,19 @@ interface PendingCall {
 export function resolveOiExecutable(explicitPath?: string, env: NodeJS.ProcessEnv = process.env): string {
   const candidate = explicitPath?.trim() || env['OI_PATH']?.trim();
   if (candidate) {
-    try {
-      accessSync(candidate, constants.X_OK);
-    } catch {
-      throw new Error(
-        `Configured oi binary is not executable: "${candidate}". Install oi from https://oi.egoist.dev/install.sh (or set OI_PATH / --oi-path).`
-      );
+    // Allow bare command names (e.g. OI_PATH=oi) to resolve via PATH; validate explicit paths strictly.
+    if (candidate.includes('/') || candidate.includes('\\')) {
+      try {
+        const st = statSync(candidate);
+        if (!st.isFile()) {
+          throw new Error("not a regular file");
+        }
+        accessSync(candidate, constants.X_OK);
+      } catch {
+        throw new Error(
+          `Configured oi binary is not executable: "${candidate}". Install oi from https://oi.egoist.dev/install.sh (or set OI_PATH / --oi-path).`
+        );
+      }
     }
     return candidate;
   }
@@ -181,6 +188,8 @@ export class OiRpcProcess extends EventEmitter {
     });
 
     child.on('error', (err: NodeJS.ErrnoException) => {
+      this.closed = true;
+      this.child = null;
       const message =
         err.code === 'ENOENT'
           ? `Could not find "${this.oiExecutable}" on PATH. Install oi via https://oi.egoist.dev/install.sh or set OI_PATH.`
@@ -343,7 +352,13 @@ export class OiRpcProcess extends EventEmitter {
 
     const exited = new Promise<void>((resolve) => {
       if (this.closed || !child) return resolve();
-      child.once('exit', () => resolve());
+      const done = () => {
+        child.off('exit', done);
+        child.off('error', done);
+        resolve();
+      };
+      child.once('exit', done);
+      child.once('error', done);
     });
 
     if (child && !this.closed) {
@@ -354,16 +369,25 @@ export class OiRpcProcess extends EventEmitter {
       }
     }
 
+    const waitLeaderOrTimeout = (ms: number): Promise<boolean> =>
+      new Promise<boolean>((resolve) => {
+        if (this.closed || !child) return resolve(true);
+        const timer = setTimeout(() => resolve(false), ms);
+        void exited.then(() => {
+          clearTimeout(timer);
+          resolve(true);
+        });
+      });
+
     const waitGroupGone = async (timeoutMs: number): Promise<boolean> => {
       const deadline = Date.now() + timeoutMs;
-      while (Date.now() < deadline) {
-        const leaderDone = await Promise.race([
-          exited.then(() => true),
-          new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 50)),
-        ]);
-        if (leaderDone && (!pid || !isProcessGroupAlive(pid))) {
-          return true;
-        }
+      if (!this.closed) {
+        const remaining = Math.max(0, deadline - Date.now());
+        const leaderExited = await waitLeaderOrTimeout(remaining);
+        if (!leaderExited) return false;
+      }
+      while (pid && isProcessGroupAlive(pid) && Date.now() < deadline) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 50));
       }
       return this.closed && (!pid || !isProcessGroupAlive(pid));
     };

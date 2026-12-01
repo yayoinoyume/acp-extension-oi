@@ -62,7 +62,9 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       oiPath = next;
       i += 1;
     } else if (arg.startsWith('--oi-path=')) {
-      oiPath = arg.slice('--oi-path='.length);
+      const val = arg.slice('--oi-path='.length);
+      if (!val) throw new Error('--oi-path requires a path argument');
+      oiPath = val;
     } else if (FORWARDED_VALUE_FLAGS.has(arg)) {
       const next = argv[i + 1];
       if (!next) throw new Error(`${arg} requires a value`);
@@ -96,7 +98,8 @@ function printHelp(): void {
       `Environment:\n` +
       `  OI_PATH        Path to the oi binary (defaults to 'oi' on PATH)\n` +
       `  OI_DB          Override oi SQLite database path\n` +
-      `  OI_NO_UPDATE   Forced to 1 for the spawned oi rpc child process\n`
+      `  OI_NO_UPDATE   Forced to 1 for the spawned oi rpc child process\n` +
+      `  OI_MODEL_PROVIDERS  Optional comma/space-separated provider allowlist (or * for all)\n`
   );
 }
 

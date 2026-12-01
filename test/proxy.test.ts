@@ -108,6 +108,7 @@ describe('OiAcpProxy end-to-end regressions', () => {
       '--sandbox',
       'on',
     ]);
+    expect(() => parseCliArgs(['--oi-path='])).toThrow();
   });
 
   it('handles initialize, sessionConfig, titles, disjoint usage, subagent permission meta, double fork, $/cancel_request, and warning notices', async () => {
@@ -138,6 +139,8 @@ describe('OiAcpProxy end-to-end regressions', () => {
       });
       const sid = created.sessionId;
       expect(sid).toBeTruthy();
+      expect(created._meta?.lody?.modelReasoningEfforts).toBeUndefined();
+      expect(created._meta?.lody?.modelCapabilities?.sourceVersion).toBeUndefined();
 
       // Prompt with subagent + child permission request
       const promptRes = await h.call('session/prompt', {
@@ -169,13 +172,16 @@ describe('OiAcpProxy end-to-end regressions', () => {
         expect(ev.params.runId).not.toMatch(/^s_child_/);
       }
 
-      // Verify warning notice preserves 'warning' level
+      // Verify warning notice preserves 'warning' level via schema-valid session_info_update
       await h.call('session/prompt', {
         sessionId: sid,
         prompt: [{ type: 'text', text: 'trigger-warning' }],
       });
       const warnNotice = h.notifications.find(
-        (n) => n.method === 'session/update' && n.params.update?._meta?.lody?.notice?.level === 'warning'
+        (n) =>
+          n.method === 'session/update' &&
+          n.params.update?.sessionUpdate === 'session_info_update' &&
+          n.params.update?._meta?.lody?.notice?.level === 'warning'
       );
       expect(warnNotice).toBeTruthy();
 
@@ -205,29 +211,26 @@ describe('OiAcpProxy end-to-end regressions', () => {
 
       // Verify session/load attaches per-turn _meta.lody.turnId to EVERY historical assistant turn
       const beforeLoad = h.notifications.length;
-      await h.call("session/load", { sessionId: sid, cwd: "/tmp/project", mcpServers: [] });
+      await h.call('session/load', { sessionId: sid, cwd: '/tmp/project', mcpServers: [] });
       const loadedTurnIds = h.notifications
         .slice(beforeLoad)
-        .filter((n) => n.method === "session/update" && n.params.update?._meta?.lody?.turnId)
+        .filter((n) => n.method === 'session/update' && n.params.update?._meta?.lody?.turnId)
         .map((n) => n.params.update._meta.lody.turnId);
       expect(loadedTurnIds.length).toBeGreaterThanOrEqual(2);
 
-      // Verify OI_DB is inherited natively by oi rpc
-      const debugEnv = await h.call("_oi/debug_env", {});
-      expect(debugEnv.OI_DB).toBe("/tmp/custom-inherited.db");
-      expect(debugEnv.OI_NO_UPDATE).toBe("1");
+      // Verify unknown internal _oi/* methods are NOT blindly exposed downstream
+      await expect(h.call('_oi/debug_env', {})).rejects.toMatchObject({ code: -32601 });
 
       // Verify parent tool_call_update carries _meta.lody.task (subagents.lifecycle)
       const taskUpdates = h.notifications.filter(
-        (n) => n.method === "session/update" && n.params.update?._meta?.lody?.task?.kind === "subagent"
+        (n) => n.method === 'session/update' && n.params.update?._meta?.lody?.task?.kind === 'subagent'
       );
       expect(taskUpdates.length).toBeGreaterThanOrEqual(2);
 
-      // Validate EVERY emitted session/update against Lody's real zSessionNotification schema
-      const sessionUpdates = h.notifications.filter((n) => n.method === "session/update");
+      // Validate EVERY emitted session/update against Lody's real zSessionNotification schema (zero exceptions)
+      const sessionUpdates = h.notifications.filter((n) => n.method === 'session/update');
       expect(sessionUpdates.length).toBeGreaterThan(0);
       for (const notif of sessionUpdates) {
-        if (notif.params.update?.sessionUpdate === "notice") continue;
         expect(() => parseSessionNotification(notif.params)).not.toThrow();
       }
 

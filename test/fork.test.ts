@@ -68,6 +68,7 @@ describe('fork & history', () => {
     ).toThrow(RpcError);
     try {
       parseForkAtTurnId({ _meta: { lody: { forkAtTurn: { version: 1, turnId: 'bad-prefix' } } } });
+      expect.unreachable('expected invalid turnId prefix to throw');
     } catch (err) {
       expect((err as RpcError).code).toBe(JSON_RPC_ERROR_CODES.INVALID_PARAMS);
     }
@@ -100,5 +101,36 @@ describe('fork & history', () => {
       .filter((u) => u['sessionUpdate'] === 'session_info_update' && (u['_meta'] as any)?.lody?.turnId)
       .map((u) => (u['_meta'] as any).lody.turnId);
     expect(turnIds).toEqual(['oi-event:e_4']);
+  });
+
+  it('deletes dangling agent_id/child references when target subagent was pruned', () => {
+    const docWithPrunedRef: OiCheckpointDocument = {
+      ...sampleDoc,
+      events: [
+        ...sampleDoc.events.slice(0, 3),
+        { id: 'e_4', parent_id: 'e_3', ts_ns: 4, kind: 'agent_spawn', plugin_id: '', tokens_in: 0, tokens_out: 0, tainted: false, payload: { child: 's_pruned_missing', note: 'spawn' } },
+        { id: 'e_5', parent_id: 'e_4', ts_ns: 5, kind: 'agent_report', plugin_id: '', tokens_in: 0, tokens_out: 0, tainted: false, payload: { agent_id: 's_pruned_missing', note: 'report' } },
+      ],
+    };
+    const { document } = remapCheckpointForFork(docWithPrunedRef, {});
+    expect(document.events[3]!.payload['child']).toBeUndefined();
+    expect(document.events[3]!.payload['note']).toBe('spawn');
+    expect(document.events[4]!.payload['agent_id']).toBeUndefined();
+    expect(document.events[4]!.payload['note']).toBe('report');
+  });
+
+  it('replays array-shaped tool_result content blocks cleanly', () => {
+    const arrayToolDoc: OiCheckpointDocument = {
+      format: 'oi-checkpoint',
+      version: 3,
+      session: { id: 's_arr', cwd: '/repo', head: 'e_2', title: '', created_ns: 1, parent_session: '', spawn_event: '', agent: '' },
+      events: [
+        { id: 'e_1', parent_id: '', ts_ns: 1, kind: 'assistant', plugin_id: '', tokens_in: 0, tokens_out: 0, tainted: false, payload: { content: [{ type: 'tool_use', id: 'tc_arr', name: 'read', input: {} }] } },
+        { id: 'e_2', parent_id: 'e_1', ts_ns: 2, kind: 'tool_result', plugin_id: '', tokens_in: 0, tokens_out: 0, tainted: false, payload: { tool_use_id: 'tc_arr', content: [{ type: 'text', text: 'line1' }, { type: 'text', text: 'line2' }], is_error: false } },
+      ],
+    };
+    const updates = buildHistoryReplayUpdates(arrayToolDoc);
+    const resultUpdate = updates.find((u) => u['sessionUpdate'] === 'tool_call_update') as any;
+    expect(resultUpdate?.content?.[0]?.content?.text).toBe('line1\nline2');
   });
 });

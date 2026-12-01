@@ -128,4 +128,30 @@ describe('usage', () => {
     expect(resolveOiDbPath([], { XDG_DATA_HOME: '/xdg' })).toBe('/xdg/oi/oi.db');
     expect(await tryReadUsageEventsFromSqlite('/nonexistent/path/oi.db', 's_1')).toBeNull();
   });
+
+  it('sanitizes non-finite token counters and respects HOME override', () => {
+    const op = extractUsageFromEvent(
+      {
+        id: 'e_nan',
+        parent_id: '',
+        ts_ns: 1,
+        kind: 'assistant',
+        plugin_id: '',
+        tokens_in: Number.NaN,
+        tokens_out: Number.POSITIVE_INFINITY,
+        tainted: false,
+        payload: {
+          usage: {
+            input_tokens: Number.NaN,
+            output_tokens: Number.POSITIVE_INFINITY,
+            cache_read_input_tokens: -5,
+            cost_usd: Number.NaN,
+          },
+        },
+      },
+      'openai/gpt-x'
+    );
+    expect(op).toBeNull();
+    expect(resolveOiDbPath([], { HOME: '/custom-home' })).toBe('/custom-home/.local/share/oi/oi.db');
+  });
 });

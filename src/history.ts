@@ -10,14 +10,7 @@ function toolKind(name: string): string {
   return 'other';
 }
 
-/**
- * Walks the active branch from root to `doc.session.head` and converts oi's
- * persisted events into ordered ACP v1 `session/update` payloads.
- *
- * Turn-end granularity: emits `_meta.lody.turnId` once per turn (on the last
- * `assistant` event before the next `user` event or end of branch), matching
- * live `syncPostTurnMetadata` turn-end coordinates while still covering tool-only turns.
- */
+/** Walks the active branch from root to `doc.session.head`. */
 export function getActiveBranchEvents(doc: OiCheckpointDocument): OiCheckpointEvent[] {
   const events = doc.events ?? [];
   if (events.length === 0) return [];
@@ -66,6 +59,11 @@ export function getTurnEndAssistantEvents(doc: OiCheckpointDocument): OiCheckpoi
   return turnEnds;
 }
 
+/**
+ * Converts the active branch into ordered ACP v1 `session/update` payloads.
+ * Turn-end granularity: emits `_meta.lody.turnId` once per turn (on the last
+ * `assistant` event before the next `user` event or end of branch).
+ */
 export function buildHistoryReplayUpdates(doc: OiCheckpointDocument): Record<string, unknown>[] {
   const branch = getActiveBranchEvents(doc);
   if (branch.length === 0) return [];
@@ -142,7 +140,15 @@ export function buildHistoryReplayUpdates(doc: OiCheckpointDocument): Record<str
       const toolCallId = typeof v['tool_use_id'] === 'string' ? v['tool_use_id'] : '';
       if (!toolCallId) continue;
       const isError = v['is_error'] === true;
-      const text = typeof v['content'] === 'string' ? v['content'] : '';
+      const text =
+        typeof v['content'] === 'string'
+          ? v['content']
+          : Array.isArray(v['content'])
+            ? v['content']
+                .map((b) => (isRecord(b) && typeof b['text'] === 'string' ? b['text'] : ''))
+                .filter(Boolean)
+                .join('\n')
+            : '';
       updates.push({
         sessionUpdate: 'tool_call_update',
         toolCallId,

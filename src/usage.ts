@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
+import { resolveHomeDir } from './models-config.js';
 import {
   LODY_EXTENSION_METHODS,
   SessionUsageAccumulator,
@@ -46,7 +46,8 @@ export function resolveOiDbPath(
   if (env['XDG_DATA_HOME'] && env['XDG_DATA_HOME'].trim().length > 0) {
     return path.join(env['XDG_DATA_HOME'].trim(), 'oi', 'oi.db');
   }
-  return path.join(os.homedir(), '.local', 'share', 'oi', 'oi.db');
+  const home = resolveHomeDir(env);
+  return home ? path.join(home, '.local', 'share', 'oi', 'oi.db') : '';
 }
 
 interface SqliteRow {
@@ -68,7 +69,7 @@ export async function tryReadUsageEventsFromSqlite(
   rootSessionId: string
 ): Promise<{ events: OiCheckpointEvent[]; headEventId?: string } | null> {
   if (!dbPath || !existsSync(dbPath)) return null;
-  let DatabaseSync: new (p: string, opts?: { readOnly?: boolean }) => {
+  let DatabaseSync: new (p: string, opts?: { readOnly?: boolean; timeout?: number }) => {
     prepare: (sql: string) => { all: (...args: unknown[]) => unknown[]; get: (...args: unknown[]) => unknown };
     close: () => void;
   };
@@ -83,7 +84,7 @@ export async function tryReadUsageEventsFromSqlite(
 
   let db: InstanceType<typeof DatabaseSync> | null = null;
   try {
-    db = new DatabaseSync(dbPath, { readOnly: true });
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1000 });
     const headRow = db.prepare('SELECT head FROM sessions WHERE id = ?').get(rootSessionId) as
       | { head?: string | null }
       | undefined;
@@ -189,27 +190,16 @@ export function extractUsageFromEvent(
   const payload = event.payload;
   if (!isRecord(payload)) return null;
 
+  const finiteNonNeg = (val: unknown): number | undefined =>
+    typeof val === 'number' && Number.isFinite(val) ? Math.max(0, val) : undefined;
   const rawUsage = isRecord(payload['usage']) ? payload['usage'] : null;
   const inclusiveInput =
-    rawUsage && typeof rawUsage['input_tokens'] === 'number'
-      ? Math.max(0, rawUsage['input_tokens'])
-      : Math.max(0, event.tokens_in || 0);
+    finiteNonNeg(rawUsage?.['input_tokens']) ?? finiteNonNeg(event.tokens_in) ?? 0;
   const outputTokens =
-    rawUsage && typeof rawUsage['output_tokens'] === 'number'
-      ? Math.max(0, rawUsage['output_tokens'])
-      : Math.max(0, event.tokens_out || 0);
-  const cacheReadInputTokens =
-    rawUsage && typeof rawUsage['cache_read_input_tokens'] === 'number'
-      ? Math.max(0, rawUsage['cache_read_input_tokens'])
-      : 0;
-  const cacheCreationInputTokens =
-    rawUsage && typeof rawUsage['cache_creation_input_tokens'] === 'number'
-      ? Math.max(0, rawUsage['cache_creation_input_tokens'])
-      : undefined;
-  const reasoningOutputTokens =
-    rawUsage && typeof rawUsage['reasoning_output_tokens'] === 'number'
-      ? Math.max(0, rawUsage['reasoning_output_tokens'])
-      : undefined;
+    finiteNonNeg(rawUsage?.['output_tokens']) ?? finiteNonNeg(event.tokens_out) ?? 0;
+  const cacheReadInputTokens = finiteNonNeg(rawUsage?.['cache_read_input_tokens']) ?? 0;
+  const cacheCreationInputTokens = finiteNonNeg(rawUsage?.['cache_creation_input_tokens']);
+  const reasoningOutputTokens = finiteNonNeg(rawUsage?.['reasoning_output_tokens']);
 
   const inputTokens = Math.max(
     0,

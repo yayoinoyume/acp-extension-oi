@@ -14,8 +14,8 @@ User-installed `oi rpc` (OI_NO_UPDATE=1)
 
 ## Features
 
-- **Model catalog and real per-model controls**: Advertises the providers declared in oi's own `~/.config/oi/config.json` (`OI_MODEL_PROVIDERS` overrides it; `*` uses the full models.dev catalog) as provider-grouped ACP `configOptions`, and publishes each model's actual reasoning-effort ladder and Fast availability from oi's catalog/config under `_meta.lody.modelCapabilities` v1 (legacy `modelReasoningEfforts` is kept in sync). Image support and max output stay in oi's model config; context size is reported at runtime through `usage_update`.
-- **Startup session config (`_meta.lody.sessionConfig`)**: Strictly validates and applies `model` (`modelId` > `configOptionValues.model`), `mode`, `effort`, and `fast` before returning session creation/restore responses.
+- **Model catalog and real per-model controls**: Advertises the providers declared in oi's own `~/.config/oi/config.json` (plus any built-in providers with API keys set in the environment; `OI_MODEL_PROVIDERS` overrides it and `*` uses the full models.dev catalog) as provider-grouped ACP `configOptions`, keeps active `effort`/`fast` options aligned with the selected model, and publishes each known model's reasoning-effort ladder and Fast availability under `_meta.lody.modelCapabilities` v1. Image support and max output stay in oi's model config; context size is reported at runtime through `usage_update`.
+- **Startup session config (`_meta.lody.sessionConfig`)**: Validates and applies `model` (`modelId` > `configOptionValues.model`), `mode`, `effort`, and `fast` before returning session creation/restore responses while ignoring unknown future keys for forward compatibility.
 - **Bilateral subagent streaming (`subagentEvents` v1 + `subagents`)**: Translates `oi`'s `subagent_update` and child session updates into `_lody/subagents/event` via `LodySubagentEmitter` with opaque run IDs, rewrites child `session/request_permission` onto the root session, and serves `_lody/subagents/list` and `_lody/subagents/cancel`.
 - **Automatic session title ownership (`sessionTitle` v1)**: Distinguishes `oi`'s immediate first-line placeholder (`titleSource: "fallback"`) from its background LLM title (`titleSource: "generated"`).
 - **Per-model token & cost accounting (`usage` v1)**: Uses `SessionUsageAccumulator` keyed by native `oi` event IDs with baseline seeding on `session/load`/`resume` so history replay never double-counts.
@@ -39,8 +39,8 @@ npm run smoke
 
 In Lody settings, add a Custom ACP Provider with:
 
-- **Command**: `node /path/to/acp-extension-oi/dist/index.js` (or `npx -y acp-extension-oi` once published)
-- **Optional environment**: `OI_PATH=/path/to/oi`, `OI_DB=/path/to/oi.db` (inherited natively by `oi rpc`), `OI_MODEL_PROVIDERS=cpamp` (comma-separated provider allowlist for the model picker). Unset, the picker mirrors the providers declared in oi's own `~/.config/oi/config.json`; `OI_MODEL_PROVIDERS=*` advertises the whole oi catalog.
+- **Command**: `node /path/to/acp-extension-oi/dist/index.js` (run `npm run build` first; or use `npx -y acp-extension-oi` once published)
+- **Optional environment**: `OI_PATH=/path/to/oi`, `OI_DB=/path/to/oi.db` (inherited natively by `oi rpc`), `OI_MODEL_PROVIDERS=<provider>` (comma-separated provider allowlist for the model picker). Unset, the picker mirrors the providers declared in oi's own `~/.config/oi/config.json` (plus env-authenticated built-in providers); `OI_MODEL_PROVIDERS=*` advertises the whole oi catalog.
 
 ### Real `oi` Contract Test (Zero API Keys)
 

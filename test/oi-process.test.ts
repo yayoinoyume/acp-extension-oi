@@ -1,5 +1,8 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { JsonFrameScanner } from '../src/oi-process.js';
+import { JsonFrameScanner, resolveOiExecutable } from '../src/oi-process.js';
 
 describe('JsonFrameScanner', () => {
   it('parses pretty-printed multi-line JSON frames split across arbitrary chunks', () => {
@@ -38,5 +41,20 @@ describe('JsonFrameScanner', () => {
 
     const bad = scanner.push('not-json-line\n');
     expect(bad).toEqual(['not-json-line']);
+  });
+});
+
+describe('resolveOiExecutable', () => {
+  it('allows bare command names via PATH and rejects directory paths', () => {
+    expect(resolveOiExecutable('oi', {})).toBe('oi');
+    expect(resolveOiExecutable(undefined, { OI_PATH: 'custom-oi' })).toBe('custom-oi');
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'oi-bin-test-'));
+    try {
+      expect(() => resolveOiExecutable(tmp, {})).toThrow(/not executable/i);
+      expect(resolveOiExecutable(process.execPath, {})).toBe(process.execPath);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

@@ -162,11 +162,19 @@ export function remapCheckpointForFork(
         const mappedChild = sessionIdMap.get(payload['child']);
         if (mappedChild) {
           payload = { ...payload, child: mappedChild };
+        } else {
+          const rest = { ...payload };
+          delete rest['child'];
+          payload = rest;
         }
       } else if (ev.kind === 'agent_report' && typeof payload['agent_id'] === 'string') {
         const mappedAgent = sessionIdMap.get(payload['agent_id']);
         if (mappedAgent) {
           payload = { ...payload, agent_id: mappedAgent };
+        } else {
+          const rest = { ...payload };
+          delete rest['agent_id'];
+          payload = rest;
         }
       } else if (ev.kind === 'compaction' && typeof payload['keep_from'] === 'string') {
         const mappedKeepFrom = payload['keep_from']

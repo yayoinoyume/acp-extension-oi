@@ -76,6 +76,12 @@ export function mapStopReasonToState(
   return { state: 'completed', taskStatus: 'completed' };
 }
 
+function toLodyTaskStatus(status: LodySubagentTask['status']): LodyTaskMeta['status'] {
+  if (status === 'running') return 'in_progress';
+  if (status === 'completed') return 'completed';
+  return 'failed';
+}
+
 function buildTaskMeta(tracked: TrackedSubagent, status: LodyTaskMeta['status']): LodyTaskMeta {
   return {
     version: 1,
@@ -296,8 +302,7 @@ export class SubagentBridge {
     // If this subagent is linked to a parent tool call on the root session, emit terminal `_meta.lody.task`
     let parentTaskUpdate: Record<string, unknown> | undefined;
     if (tracked && tracked.parentToolCallId && tracked.parentSessionId === tracked.rootSessionId) {
-      const lodyTaskStatus: LodyTaskMeta['status'] =
-        state === 'completed' ? 'completed' : 'failed';
+      const lodyTaskStatus = toLodyTaskStatus(tracked.status);
       parentTaskUpdate = {
         sessionUpdate: 'tool_call_update',
         toolCallId: tracked.parentToolCallId,
@@ -352,12 +357,7 @@ export class SubagentBridge {
 
     const next: Record<string, unknown> = { ...update, content: filtered };
     if (attachTaskMeta && linkedTracked) {
-      const taskStatus: LodyTaskMeta['status'] =
-        linkedTracked.status === 'running'
-          ? 'in_progress'
-          : linkedTracked.status === 'completed'
-            ? 'completed'
-            : 'failed';
+      const taskStatus = toLodyTaskStatus(linkedTracked.status);
       next['_meta'] = mergeLodyMeta(update['_meta'], {
         task: buildTaskMeta(linkedTracked, taskStatus),
       });
@@ -531,9 +531,9 @@ export class SubagentBridge {
   }
 
   async disconnectAll(): Promise<void> {
-    for (const emitter of this.emitters.values()) {
-      await emitter.disconnect();
-    }
+    await Promise.allSettled(
+      Array.from(this.emitters.values(), (emitter) => emitter.disconnect())
+    );
   }
 
   clearSession(rootSessionId: string): void {
