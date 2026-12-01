@@ -123,6 +123,30 @@ function providerOf(modelId: string): string {
   return slash > 0 ? modelId.slice(0, slash) : 'default';
 }
 
+/**
+ * Parses `OI_MODEL_PROVIDERS` (comma/space separated provider ids, e.g. "cpamp")
+ * into an allowlist for the advertised model catalog. An empty set keeps every
+ * provider from `_oi/models` (the default, backward compatible).
+ */
+export function parseModelProviderFilter(raw: string | undefined): Set<string> {
+  if (!raw) return new Set();
+  return new Set(
+    raw
+      .split(/[,;\s]+/)
+      .map((entry) => entry.trim())
+      .filter((entry) => entry.length > 0)
+  );
+}
+
+/** Keeps only models whose provider (text before the first `/`) is allowlisted. */
+export function filterModelsByProvider(
+  models: readonly OiModelInfo[],
+  providers: ReadonlySet<string>
+): OiModelInfo[] {
+  if (providers.size === 0) return [...models];
+  return models.filter((model) => providers.has(providerOf(model.modelId)));
+}
+
 export function mergeModelConfigOptions(
   rawConfigOptions: unknown,
   catalogModels: readonly OiModelInfo[]

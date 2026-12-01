@@ -40,7 +40,7 @@ npm run smoke
 In Lody settings, add a Custom ACP Provider with:
 
 - **Command**: `node /path/to/acp-extension-oi/dist/index.js` (or `npx -y acp-extension-oi` once published)
-- **Optional environment**: `OI_PATH=/path/to/oi`, `OI_DB=/path/to/oi.db` (inherited natively by `oi rpc`)
+- **Optional environment**: `OI_PATH=/path/to/oi`, `OI_DB=/path/to/oi.db` (inherited natively by `oi rpc`), `OI_MODEL_PROVIDERS=cpamp` (comma-separated provider allowlist for the model picker; unset = oi's whole catalog)
 
 ### Real `oi` Contract Test (Zero API Keys)
 

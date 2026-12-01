@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildModelReasoningEfforts,
+  filterModelsByProvider,
   mergeModelConfigOptions,
+  parseModelProviderFilter,
   parseSessionConfigMeta,
 } from '../src/models-config.js';
 import { JSON_RPC_ERROR_CODES, RpcError } from '../src/types.js';
@@ -79,5 +81,26 @@ describe('models-config', () => {
     } catch (err) {
       expect((err as RpcError).code).toBe(JSON_RPC_ERROR_CODES.INVALID_PARAMS);
     }
+  });
+});
+
+describe('model provider allowlist', () => {
+  const models = [
+    { modelId: 'cpamp/group/auto-deepseek-flash', name: 'DeepSeek Flash', api: 'responses', context: 1000000 },
+    { modelId: 'cpamp/group/auto-glm-5-3-flash', name: 'GLM Flash', api: 'responses', context: 1000000 },
+    { modelId: 'anthropic/claude-opus-5-5', name: 'Claude Opus 5.5', api: 'anthropic', context: 200000 },
+  ];
+
+  it('parses a comma or space separated list', () => {
+    expect([...parseModelProviderFilter(' cpamp, openai ') ]).toEqual(['cpamp', 'openai']);
+    expect([...parseModelProviderFilter('')]).toEqual([]);
+  });
+
+  it('keeps only allowlisted providers and keeps everything when empty', () => {
+    expect(filterModelsByProvider(models, new Set(['cpamp'])).map((m) => m.modelId)).toEqual([
+      'cpamp/group/auto-deepseek-flash',
+      'cpamp/group/auto-glm-5-3-flash',
+    ]);
+    expect(filterModelsByProvider(models, new Set())).toHaveLength(3);
   });
 });

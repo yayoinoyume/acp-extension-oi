@@ -18,7 +18,9 @@ import { buildHistoryReplayUpdates, getTurnEndAssistantEvents } from './history.
 import {
   buildModelReasoningEfforts,
   extractCurrentModelId,
+  filterModelsByProvider,
   mergeModelConfigOptions,
+  parseModelProviderFilter,
   parseSessionConfigMeta,
 } from './models-config.js';
 import { OiRpcProcess, type OiProcessOptions } from './oi-process.js';
@@ -112,6 +114,7 @@ export class OiAcpProxy {
   private initialized = false;
   private initPromise: Promise<unknown> | null = null;
   private clientNoticesEnabled = false;
+  private readonly modelProviderFilter: Set<string>;
   private upstreamQueue: Promise<void> = Promise.resolve();
 
   constructor(options: OiAcpProxyOptions = {}) {
@@ -122,6 +125,9 @@ export class OiAcpProxy {
 
     this.upstream = new OiRpcProcess(options);
     this.dbPath = resolveOiDbPath(options.oiArgs, options.env, options.cwd);
+    this.modelProviderFilter = parseModelProviderFilter(
+      (options.env ?? process.env)['OI_MODEL_PROVIDERS']
+    );
     this.subagents = new SubagentBridge((method, event) => this.sendNotification(method, event));
     this.usage = new UsageTracker((method, update) => this.sendNotification(method, update));
     this.activity = new ActivityTracker((method, update) => this.sendNotification(method, update));
@@ -476,7 +482,7 @@ export class OiAcpProxy {
     try {
       const res = await this.upstream.call<OiModelsResponse>('_oi/models', {});
       if (res && Array.isArray(res.models)) {
-        this.catalogModels = res.models;
+        this.catalogModels = filterModelsByProvider(res.models, this.modelProviderFilter);
       }
     } catch {
       // Non-fatal fallback

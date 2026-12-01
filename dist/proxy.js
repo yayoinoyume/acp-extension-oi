@@ -3,7 +3,7 @@ import { ActivityTracker } from './activity.js';
 import { ADAPTER_NAME, ADAPTER_VERSION, UPSTREAM_CLIENT_CAPABILITIES, buildInitializeResponse, parseClientCapabilities, } from './capabilities.js';
 import { findLatestTurnEventId, formatTurnId, parseForkAtTurnId, remapCheckpointForFork, } from './fork.js';
 import { buildHistoryReplayUpdates, getTurnEndAssistantEvents } from './history.js';
-import { buildModelReasoningEfforts, extractCurrentModelId, mergeModelConfigOptions, parseSessionConfigMeta, } from './models-config.js';
+import { buildModelReasoningEfforts, extractCurrentModelId, filterModelsByProvider, mergeModelConfigOptions, parseModelProviderFilter, parseSessionConfigMeta, } from './models-config.js';
 import { OiRpcProcess } from './oi-process.js';
 import { SubagentBridge, extractAllowOptionIds, withSubagentPermissionMeta, } from './subagents.js';
 import { TitleTracker } from './titles.js';
@@ -54,6 +54,7 @@ export class OiAcpProxy {
     initialized = false;
     initPromise = null;
     clientNoticesEnabled = false;
+    modelProviderFilter;
     upstreamQueue = Promise.resolve();
     constructor(options = {}) {
         this.input = options.input ?? process.stdin;
@@ -62,6 +63,7 @@ export class OiAcpProxy {
         this.onClose = options.onClose;
         this.upstream = new OiRpcProcess(options);
         this.dbPath = resolveOiDbPath(options.oiArgs, options.env, options.cwd);
+        this.modelProviderFilter = parseModelProviderFilter((options.env ?? process.env)['OI_MODEL_PROVIDERS']);
         this.subagents = new SubagentBridge((method, event) => this.sendNotification(method, event));
         this.usage = new UsageTracker((method, update) => this.sendNotification(method, update));
         this.activity = new ActivityTracker((method, update) => this.sendNotification(method, update));
@@ -364,7 +366,7 @@ export class OiAcpProxy {
         try {
             const res = await this.upstream.call('_oi/models', {});
             if (res && Array.isArray(res.models)) {
-                this.catalogModels = res.models;
+                this.catalogModels = filterModelsByProvider(res.models, this.modelProviderFilter);
             }
         }
         catch {
