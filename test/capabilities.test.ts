@@ -38,13 +38,31 @@ describe('capabilities', () => {
   });
 
   it('parses bilateral client capabilities via acp-extension-core', () => {
-    expect(parseClientCapabilities({})).toEqual({ subagentEvents: false });
+    expect(parseClientCapabilities({})).toEqual({ subagentEvents: false, terminal: false });
     expect(
       parseClientCapabilities({
         clientCapabilities: {
           _meta: { lody: { subagentEvents: { version: 1 } } },
         },
       })
-    ).toEqual({ subagentEvents: true });
+    ).toEqual({ subagentEvents: true, terminal: false });
+  });
+
+  it('advertises terminal auth for oi setup when the client supports it', () => {
+    const noTerminal = buildInitializeResponse({}, { terminalAuth: false });
+    expect(noTerminal['authMethods']).toEqual([]);
+
+    const res = buildInitializeResponse({}, { terminalAuth: true });
+    const methods = res['authMethods'] as Array<Record<string, unknown>>;
+    expect(methods).toHaveLength(1);
+    expect(methods[0]).toMatchObject({
+      id: 'oi-setup',
+      name: 'Set up oi',
+      type: 'terminal',
+      args: ['--setup'],
+    });
+    expect(
+      parseClientCapabilities({ clientCapabilities: { terminal: true } })
+    ).toEqual({ subagentEvents: false, terminal: true });
   });
 });

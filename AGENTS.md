@@ -16,8 +16,14 @@ this repository never imports Lody workspace packages and never reimplements oi.
 
 ## Ownership
 
-- `src/index.ts` parses CLI flags and wires the proxy. The adapter cwd is passed
-  into the proxy so a project-level `<cwd>/.oi/config.json` is loaded.
+- `src/index.ts` parses CLI flags, resolves/downloads the oi executable and
+  wires the proxy. The adapter cwd is passed into the proxy so a project-level
+  `<cwd>/.oi/config.json` is loaded.
+- `src/oi-download.ts` owns the pinned oi release table, checksum verification,
+  cache path, system-curl download (proxy-aware) and the PATH fallback. Bump
+  `OI_VERSION` and the SHA-256 table together; never trust an unverified binary.
+- `src/setup.ts` runs `oi`'s interactive TUI for `--setup` (terminal auth).
+  Lody's Machine RPC auth cannot run terminal auth, so this is user-invoked.
 - `src/proxy.ts` is the ACP v1 front end: initialize, session
   new/load/resume/fork/close, prompt streaming, config and mode changes,
   `session/request_permission` bridging, notifications, turn metadata and
@@ -30,7 +36,8 @@ this repository never imports Lody workspace packages and never reimplements oi.
   `_meta.lody.modelCapabilities`. Unknown models stay unknown.
 - `src/capabilities.ts` is the only source of advertised Core capabilities.
   Never advertise an unimplemented one (`sessionActivity`, plan mode, steering
-  and the other exclusions stay off).
+  and the other exclusions stay off). The terminal `oi-setup` auth method is
+  advertised only when the client enables `terminal`.
 - `src/subagents.ts` translates oi child sessions into Core subagent
   events/list/cancel. `_meta.lody.subagentRunId` is emitted only after the
   client negotiates `subagentEvents`.
@@ -55,3 +62,5 @@ this repository never imports Lody workspace packages and never reimplements oi.
   Never emit a turnId twice for the same turn.
 - Tests must be deterministic: no real sleeps or live network except the
   opt-in contract and E2E suites gated by `OI_PATH` / `LODY_E2E_MODEL`.
+  Download tests inject a fake fetch; the production downloader uses curl so
+  proxy variables and mirrors work.

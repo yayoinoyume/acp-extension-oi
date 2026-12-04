@@ -3,7 +3,9 @@ import { realpathSync } from 'node:fs';
 import { constants as osConstants } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { ADAPTER_NAME, ADAPTER_VERSION } from './capabilities.js';
+import { ensureOiBinary } from './oi-download.js';
 import { OiAcpProxy } from './proxy.js';
+import { runOiSetup } from './setup.js';
 
 export { OiAcpProxy } from './proxy.js';
 export { OiRpcProcess, resolveOiExecutable } from './oi-process.js';
@@ -14,6 +16,8 @@ export * from './usage.js';
 export * from './fork.js';
 export * from './history.js';
 export * from './subagents.js';
+export * from './oi-download.js';
+export * from './setup.js';
 export * from './types.js';
 
 export interface ParsedCliArgs {
@@ -21,6 +25,7 @@ export interface ParsedCliArgs {
   oiArgs: string[];
   help: boolean;
   version: boolean;
+  setup: boolean;
 }
 
 const FORWARDED_VALUE_FLAGS = new Set([
@@ -48,6 +53,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
   const oiArgs: string[] = [];
   let help = false;
   let version = false;
+  let setup = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
@@ -55,6 +61,8 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       help = true;
     } else if (arg === '-v' || arg === '--version') {
       version = true;
+    } else if (arg === '--setup') {
+      setup = true;
     } else if (arg === '--oi-path') {
       const next = argv[i + 1];
       if (!next) throw new Error('--oi-path requires a path argument');
@@ -85,7 +93,7 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
     }
   }
 
-  return { oiPath, oiArgs, help, version };
+  return { oiPath, oiArgs, help, version, setup };
 }
 
 function printHelp(): void {
@@ -93,9 +101,12 @@ function printHelp(): void {
     `${ADAPTER_NAME} v${ADAPTER_VERSION}\n` +
       `Lody ACP v1 adapter for egoist/oi (oi rpc).\n\n` +
       `Usage:\n` +
-      `  acp-extension-oi [--oi-path /path/to/oi] [--db PATH] [--sandbox on|require|off] [--no-net]\n\n` +
+      `  acp-extension-oi [--oi-path /path/to/oi] [--db PATH] [--sandbox on|require|off] [--no-net]\n` +
+      `  acp-extension-oi --setup\n\n` +
       `Environment:\n` +
-      `  OI_PATH        Path to the oi binary (defaults to 'oi' on PATH)\n` +
+      `  OI_PATH        Path to the oi binary (skips the pinned download)\n` +
+      `  OI_DOWNLOAD_BASE_URL  Optional mirror base for the pinned oi release assets\n` +
+      `  ACP_EXTENSION_OI_CACHE_DIR  Optional cache root override\n` +
       `  OI_DB          Override oi SQLite database path\n` +
       `  OI_NO_UPDATE   Forced to 1 for the spawned oi rpc child process\n` +
       `  OI_MODEL_PROVIDERS  Optional comma/space-separated provider allowlist (or * for all)\n`
@@ -132,9 +143,14 @@ async function main(): Promise<void> {
     process.exit(0);
   }
 
+  const oiPath = await ensureOiBinary({ explicitPath: parsed.oiPath });
+  if (parsed.setup) {
+    process.exit(await runOiSetup(oiPath));
+  }
+
   let shuttingDown = false;
   const proxy = new OiAcpProxy({
-    oiPath: parsed.oiPath,
+    oiPath,
     oiArgs: parsed.oiArgs,
     cwd: process.cwd(),
     onFatal: (err) => {

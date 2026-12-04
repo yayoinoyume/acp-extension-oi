@@ -9,7 +9,7 @@ Lody Host (ACP v1 + acp-extension-core 0.4.0)
 acp-extension-oi
     │ stdio NDJSON JSON-RPC 2.0 (ACP v1 + _oi/*)
     ▼
-User-installed `oi rpc` (OI_NO_UPDATE=1)
+Pinned/downloaded or `OI_PATH`-provided `oi rpc` (OI_NO_UPDATE=1)
 ```
 
 ## Features
@@ -25,21 +25,29 @@ User-installed `oi rpc` (OI_NO_UPDATE=1)
 
 ## Quick Start
 
-Install `oi` from [oi.egoist.dev](https://oi.egoist.dev), then build and test this adapter:
+The npm package downloads the pinned official `oi` release on first run
+(`v0.1.16`), verifies its SHA-256, caches it under
+`~/.cache/acp-extension-oi/`, and reuses it on later starts. A global `oi`
+install is optional; `OI_PATH` always overrides the download.
 
 ```bash
-npm install
-npm run check
-npm run build
-npm run smoke
+npx -y acp-extension-oi --setup   # open the oi TUI: /provider or oi login codex
+npx -y acp-extension-oi           # ACP stdio server used by the client
 ```
+
+`--setup` needs a real terminal. Lody's Machine RPC authentication flow does
+not support terminal auth, so users run setup themselves; the adapter still
+publishes the ACP `terminal` auth method for Registry/clients that support it.
 
 ### Use in Lody (Custom ACP Provider)
 
 In Lody settings, add a Custom ACP Provider with:
 
-- **Command**: `node /path/to/acp-extension-oi/dist/index.js` (run `npm run build` first; or use `npx -y acp-extension-oi` once published)
-- **Optional environment**: `OI_PATH=/path/to/oi`, `OI_DB=/path/to/oi.db` (inherited natively by `oi rpc`), `OI_MODEL_PROVIDERS=<provider>` (comma-separated provider allowlist for the model picker). Unset, the picker mirrors the providers declared in oi's own `~/.config/oi/config.json` (plus env-authenticated built-in providers); `OI_MODEL_PROVIDERS=*` advertises the whole oi catalog.
+- **Command**: `npx -y acp-extension-oi` (or `node /path/to/acp-extension-oi/dist/index.js` after `npm run build`)
+- **Optional environment**: `OI_PATH=/path/to/oi` (skip the download), `OI_DB=/path/to/oi.db` (inherited natively by `oi rpc`), `OI_MODEL_PROVIDERS=<provider>` (comma-separated provider allowlist for the model picker), `OI_DOWNLOAD_BASE_URL=<mirror-base>` (mirror the pinned release assets). Unset, the picker mirrors the providers declared in oi's own `~/.config/oi/config.json` (plus env-authenticated built-in providers); `OI_MODEL_PROVIDERS=*` advertises the whole oi catalog.
+
+If the download fails, the adapter falls back to `oi` on `PATH` and prints the
+download error to stderr.
 
 ### Real `oi` Contract Test (Zero API Keys)
 

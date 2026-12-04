@@ -491,7 +491,7 @@ export class OiAcpProxy {
     this.initialized = true;
     await this.refreshModelCatalog();
 
-    return buildInitializeResponse(upstreamResult);
+    return buildInitializeResponse(upstreamResult, { terminalAuth: negotiated.terminal });
   }
 
   private async refreshModelCatalog(): Promise<void> {
