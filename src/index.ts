@@ -143,6 +143,13 @@ async function main(): Promise<void> {
     process.exit(0);
   }
 
+  if (parsed.setup && (!process.stdin.isTTY || !process.stdout.isTTY || !process.stderr.isTTY)) {
+    process.stderr.write(
+      'acp-extension-oi: oi setup needs a terminal. Run `acp-extension-oi --setup` in a terminal, or configure oi separately.\n'
+    );
+    process.exit(1);
+  }
+
   const oiPath = await ensureOiBinary({ explicitPath: parsed.oiPath });
   if (parsed.setup) {
     process.exit(await runOiSetup(oiPath));

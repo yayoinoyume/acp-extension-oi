@@ -47,7 +47,8 @@ In Lody settings, add a Custom ACP Provider with:
 - **Optional environment**: `OI_PATH=/path/to/oi` (skip the download), `OI_DB=/path/to/oi.db` (inherited natively by `oi rpc`), `OI_MODEL_PROVIDERS=<provider>` (comma-separated provider allowlist for the model picker), `OI_DOWNLOAD_BASE_URL=<mirror-base>` (mirror the pinned release assets). Unset, the picker mirrors the providers declared in oi's own `~/.config/oi/config.json` (plus env-authenticated built-in providers); `OI_MODEL_PROVIDERS=*` advertises the whole oi catalog.
 
 If the download fails, the adapter falls back to `oi` on `PATH` and prints the
-download error to stderr.
+download error to stderr. Intel Macs (`darwin/x64`) have no official oi
+binary; set `OI_PATH` to a locally installed oi there.
 
 ### Real `oi` Contract Test (Zero API Keys)
 

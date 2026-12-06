@@ -13,7 +13,7 @@ export async function runOiSetup(
   oiPath: string,
   options: RunOiSetupOptions = {}
 ): Promise<number> {
-  if (!process.stdin.isTTY) {
+  if (!process.stdin.isTTY || !process.stdout.isTTY || !process.stderr.isTTY) {
     process.stderr.write(
       'acp-extension-oi: oi setup needs a terminal. Run `acp-extension-oi --setup` in a terminal, or configure oi separately.\n'
     );

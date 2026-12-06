@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
@@ -7,7 +7,6 @@ import {
   readFileSync,
   renameSync,
   rmSync,
-  statSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
@@ -20,7 +19,6 @@ export interface OiBinaryTarget {
   asset: string;
   binary: string;
   sha256: string;
-  size: number;
 }
 
 const OI_BINARIES: Record<string, OiBinaryTarget> = {
@@ -28,31 +26,26 @@ const OI_BINARIES: Record<string, OiBinaryTarget> = {
     asset: 'oi-darwin-arm64',
     binary: 'oi',
     sha256: '414bfe751f8dbfcf7277e529e6208d0b96837dc33bcc2f8e52b4f63e7f900f11',
-    size: 3_676_224,
   },
   'linux-arm64': {
     asset: 'oi-linux-arm64',
     binary: 'oi',
     sha256: 'f586fe75691f31166840b6a1434edb9c32072196b2b4eaf1ed7d7d355cfec0e8',
-    size: 3_615_096,
   },
   'linux-x64': {
     asset: 'oi-linux-x64',
     binary: 'oi',
     sha256: '719fcb461aca13d7a8946721cd26d3dba469d194e3f3b9eba194ba2b4eef0e10',
-    size: 3_909_416,
   },
   'win32-arm64': {
     asset: 'oi-windows-arm64.exe',
     binary: 'oi.exe',
     sha256: '0509e666ae1e6ffce81666d9accc38a1cbe5b57fa373d917f868165aede03c29',
-    size: 3_683_328,
   },
   'win32-x64': {
     asset: 'oi-windows-x64.exe',
     binary: 'oi.exe',
     sha256: 'd5931abd37b7551b066f6ed4c1d5aff2b8f03026f300517e55bd9f51cbff6f77',
-    size: 4_144_640,
   },
 };
 
@@ -113,7 +106,7 @@ function downloadWithFetch(
   return fetchImpl(url, { redirect: 'follow', signal: AbortSignal.timeout(20_000) }).then(
     async (response) => {
       if (!response.ok) throw new Error(`HTTP ${response.status} ${response.statusText}`);
-      writeFileSync(tmp, Buffer.from(await response.arrayBuffer()));
+      writeFileSync(tmp, Buffer.from(await response.arrayBuffer()), { mode: 0o600 });
     }
   );
 }
@@ -133,11 +126,13 @@ function downloadWithCurl(
     const child = spawn(
       'curl',
       [
+        '-q',
         '-fsSL',
-        '--retry', '2',
+        '--retry', '1',
         '--retry-delay', '1',
-        '--connect-timeout', '15',
-        '--max-time', '45',
+        '--retry-max-time', '30',
+        '--connect-timeout', '10',
+        '--max-time', '20',
         '-o', tmp,
         url,
       ],
@@ -148,7 +143,7 @@ function downloadWithCurl(
       stderr = (stderr + chunk.toString()).slice(-4096);
     });
     child.once('error', (err: NodeJS.ErrnoException) => {
-      if (err.code === 'ENOENT') resolve(false);
+      if (err.code === 'ENOENT' || err.code === 'EINVAL' || err.code === 'EPERM') resolve(false);
       else reject(err);
     });
     child.once('exit', (code) => {
@@ -172,8 +167,8 @@ export async function downloadOiBinary(
   fetchImpl?: FetchLike,
   env: NodeJS.ProcessEnv = process.env
 ): Promise<void> {
-  mkdirSync(path.dirname(destination), { recursive: true });
-  const tmp = `${destination}.tmp-${process.pid}-${Date.now()}`;
+  mkdirSync(path.dirname(destination), { recursive: true, mode: 0o700 });
+  const tmp = `${destination}.tmp-${process.pid}-${randomBytes(12).toString('hex')}`;
   try {
     if (fetchImpl) {
       await downloadWithFetch(url, tmp, fetchImpl);
@@ -186,7 +181,22 @@ export async function downloadOiBinary(
       throw new Error(`SHA-256 mismatch: expected ${expectedSha256}, got ${actual}`);
     }
     if (process.platform !== 'win32') chmodSync(tmp, 0o755);
-    if (existsSync(destination)) rmSync(destination, { force: true });
+    if (existsSync(destination)) {
+      let existing: string;
+      try {
+        existing = await sha256File(destination);
+      } catch (err) {
+        rmSync(tmp, { force: true });
+        throw new Error(
+          `existing oi is unreadable: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+      if (existing === expectedSha256.toLowerCase()) {
+        rmSync(tmp, { force: true });
+        return;
+      }
+      rmSync(destination, { force: true });
+    }
     renameSync(tmp, destination);
   } catch (err) {
     rmSync(tmp, { force: true });
@@ -218,24 +228,38 @@ export async function ensureOiBinary(options: EnsureOiBinaryOptions = {}): Promi
   const key = oiPlatformKey(platform, arch);
   const target = key ? OI_BINARIES[key] : undefined;
   if (!key || !target) {
-    throw new Error(
-      `No official oi release for ${platform}/${arch}. Install oi from https://oi.egoist.dev/install.sh and set OI_PATH, or use a supported platform.`
+    process.stderr.write(
+      `acp-extension-oi: no official oi release for ${platform}/${arch}; falling back to "oi" on PATH (set OI_PATH to override).\n`
     );
+    return 'oi';
   }
 
   const destination = resolveOiCachePath(key, target.binary, env);
   if (existsSync(destination)) {
+    let actual: string | undefined;
     try {
-      if ((await sha256File(destination)) === target.sha256) {
-        if (process.platform !== 'win32') chmodSync(destination, 0o755);
-        return destination;
-      }
-    } catch {
-      // Re-download a corrupt cache entry.
+      actual = await sha256File(destination);
+    } catch (err) {
+      process.stderr.write(
+        `acp-extension-oi: cached oi is unreadable (${err instanceof Error ? err.message : String(err)}); falling back to "oi" on PATH\n`
+      );
+      return 'oi';
     }
-    rmSync(destination, { force: true });
+    if (actual === target.sha256) {
+      if (process.platform !== 'win32') chmodSync(destination, 0o755);
+      return destination;
+    }
+    try {
+      rmSync(destination, { force: true });
+    } catch (err) {
+      process.stderr.write(
+        `acp-extension-oi: cannot replace cached oi (${err instanceof Error ? err.message : String(err)}); falling back to "oi" on PATH\n`
+      );
+      return 'oi';
+    }
   }
 
+  process.stderr.write(`acp-extension-oi: downloading oi ${OI_VERSION} (${platform}/${arch})...\n`);
   try {
     await downloadOiBinary(
       resolveOiDownloadUrl(target.asset, env),
@@ -250,14 +274,5 @@ export async function ensureOiBinary(options: EnsureOiBinaryOptions = {}): Promi
       `acp-extension-oi: could not download oi ${OI_VERSION} (${err instanceof Error ? err.message : String(err)}); falling back to "oi" on PATH\n`
     );
     return 'oi';
-  }
-}
-
-/** Resolve the size of a cached/downloaded binary (used by diagnostics/tests). */
-export function oiBinarySize(file: string): number | undefined {
-  try {
-    return statSync(file).size;
-  } catch {
-    return undefined;
   }
 }

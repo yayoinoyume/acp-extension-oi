@@ -80,9 +80,9 @@ describe('oi download', () => {
     ).resolves.toBe('/custom/oi');
   });
 
-  it('reports unsupported platforms clearly', async () => {
+  it('falls back to PATH for unsupported platforms', async () => {
     await expect(
       ensureOiBinary({ platform: 'darwin', arch: 'x64', fetchImpl: async () => new Response('') })
-    ).rejects.toThrow('No official oi release for darwin/x64');
+    ).resolves.toBe('oi');
   });
 });
