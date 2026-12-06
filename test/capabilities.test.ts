@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   buildInitializeResponse,
   buildLodyExtensionCapabilities,
+  buildTerminalAuthMethods,
   parseClientCapabilities,
 } from '../src/capabilities.js';
 
@@ -37,32 +38,61 @@ describe('capabilities', () => {
     expect(caps['sessionCapabilities']).toEqual({ list: {}, resume: {}, close: {}, fork: {} });
   });
 
-  it('parses bilateral client capabilities via acp-extension-core', () => {
-    expect(parseClientCapabilities({})).toEqual({ subagentEvents: false, terminal: false });
+  it('parses bilateral client capabilities accurately and ignores tool-execution terminal flag', () => {
+    expect(parseClientCapabilities({})).toEqual({
+      subagentEvents: false,
+      terminalAuth: false,
+      legacyTerminalAuth: false,
+    });
+    // Tool-execution clientCapabilities.terminal MUST NOT enable terminal auth
     expect(
       parseClientCapabilities({
         clientCapabilities: {
-          _meta: { lody: { subagentEvents: { version: 1 } } },
+          terminal: true,
+          auth: { terminal: false },
         },
       })
-    ).toEqual({ subagentEvents: true, terminal: false });
+    ).toEqual({
+      subagentEvents: false,
+      terminalAuth: false,
+      legacyTerminalAuth: false,
+    });
+    expect(
+      parseClientCapabilities({
+        clientCapabilities: {
+          auth: { terminal: true },
+          _meta: {
+            lody: { subagentEvents: { version: 1 } },
+            'terminal-auth': true,
+          },
+        },
+      })
+    ).toEqual({
+      subagentEvents: true,
+      terminalAuth: true,
+      legacyTerminalAuth: true,
+    });
   });
 
-  it('advertises terminal auth for oi setup when the client supports it', () => {
-    const noTerminal = buildInitializeResponse({}, { terminalAuth: false });
-    expect(noTerminal['authMethods']).toEqual([]);
-
-    const res = buildInitializeResponse({}, { terminalAuth: true });
-    const methods = res['authMethods'] as Array<Record<string, unknown>>;
-    expect(methods).toHaveLength(1);
-    expect(methods[0]).toMatchObject({
+  it('gates terminal authMethods on auth.terminal and omits legacy _meta for pure ACP v1 clients', () => {
+    const v1 = buildInitializeResponse(
+      { agentInfo: { version: '0.1.16' } },
+      { terminalAuth: true, legacyTerminalAuth: false }
+    );
+    const v1Methods = v1['authMethods'] as Array<Record<string, unknown>>;
+    expect(v1Methods).toHaveLength(1);
+    expect(v1Methods[0]).toMatchObject({
       id: 'oi-setup',
-      name: 'Set up oi',
       type: 'terminal',
       args: ['--setup'],
     });
-    expect(
-      parseClientCapabilities({ clientCapabilities: { terminal: true } })
-    ).toEqual({ subagentEvents: false, terminal: true });
+    expect(v1Methods[0]!['_meta']).toBeUndefined();
+
+    const legacy = buildTerminalAuthMethods({ legacyTerminalAuth: true });
+    const legacyMeta = (legacy[0]!['_meta'] as Record<string, Record<string, unknown>>)['terminal-auth']!;
+    expect(legacyMeta['label']).toBe('Set up oi');
+    expect(typeof legacyMeta['command']).toBe('string');
+    expect(Array.isArray(legacyMeta['args'])).toBe(true);
+    expect((legacyMeta['args'] as string[]).at(-1)).toBe('--setup');
   });
 });

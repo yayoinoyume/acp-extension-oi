@@ -428,7 +428,10 @@ export class OiAcpProxy {
 
     switch (method) {
       case 'authenticate':
-        return this.callUpstreamTracked(downstreamId, 'authenticate', params);
+        throw new RpcError(
+          JSON_RPC_ERROR_CODES.INVALID_REQUEST,
+          'authenticate is unavailable: this adapter advertises terminal auth only'
+        );
       case 'session/new':
         return this.handleSessionNew(downstreamId, params);
       case 'session/load':
@@ -491,7 +494,10 @@ export class OiAcpProxy {
     this.initialized = true;
     await this.refreshModelCatalog();
 
-    return buildInitializeResponse(upstreamResult, { terminalAuth: negotiated.terminal });
+    return buildInitializeResponse(upstreamResult, {
+      terminalAuth: negotiated.terminalAuth,
+      legacyTerminalAuth: negotiated.legacyTerminalAuth,
+    });
   }
 
   private async refreshModelCatalog(): Promise<void> {

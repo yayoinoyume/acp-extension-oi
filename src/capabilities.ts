@@ -2,6 +2,8 @@ import {
   supportsLodySubagentEvents,
   type LodyExtensionCapabilities,
 } from 'acp-extension-core';
+import { realpathSync } from 'node:fs';
+import path from 'node:path';
 import { isRecord } from './types.js';
 
 export const ADAPTER_NAME = 'acp-extension-oi';
@@ -23,41 +25,65 @@ export const UPSTREAM_CLIENT_CAPABILITIES = {
 
 export interface NegotiatedClientCapabilities {
   subagentEvents: boolean;
-  terminal: boolean;
+  terminalAuth: boolean;
+  legacyTerminalAuth: boolean;
 }
 
 export function parseClientCapabilities(params: unknown): NegotiatedClientCapabilities {
   const clientCapabilities = isRecord(params) ? params['clientCapabilities'] : undefined;
+  const auth =
+    isRecord(clientCapabilities) && isRecord(clientCapabilities['auth'])
+      ? clientCapabilities['auth']
+      : undefined;
+  const meta =
+    isRecord(clientCapabilities) && isRecord(clientCapabilities['_meta'])
+      ? clientCapabilities['_meta']
+      : undefined;
+
   return {
     subagentEvents: supportsLodySubagentEvents(clientCapabilities),
-    terminal: isRecord(clientCapabilities) && clientCapabilities['terminal'] === true,
+    terminalAuth: auth?.['terminal'] === true,
+    legacyTerminalAuth: meta?.['terminal-auth'] === true,
   };
 }
 
-/**
- * ACP terminal auth entry point for `oi`'s interactive TUI. Registry validation
- * requires at least one agent/terminal auth method; the registry client sends
- * `clientCapabilities.terminal = true`. Lody's own Machine RPC auth flow does
- * not support terminal auth, so users still run `--setup` manually.
- */
-export function buildTerminalAuthMethods(): Array<Record<string, unknown>> {
-  const argv0 = process.argv[0] ?? 'node';
+function resolveSelfSetupLaunch(): { command: string; args: string[] } {
+  const execPath = process.execPath;
   const argv1 = process.argv[1];
-  const launch =
-    argv1 && argv0.includes('node') && argv1.endsWith('.js')
-      ? { command: argv0, args: [argv1, '--setup'] }
-      : { command: 'acp-extension-oi', args: ['--setup'] };
-  return [
-    {
-      id: 'oi-setup',
-      name: 'Set up oi',
-      description: 'Open the oi terminal UI to add a model provider or sign in',
-      type: 'terminal',
-      args: ['--setup'],
-      env: {},
-      _meta: { 'terminal-auth': { ...launch, label: 'Set up oi' } },
-    },
-  ];
+  if (argv1 && path.basename(execPath).toLowerCase().includes('node')) {
+    let script = argv1;
+    try {
+      script = realpathSync(argv1);
+    } catch {
+      // Keep argv1 as-is if it cannot be resolved
+    }
+    return { command: execPath, args: [script, '--setup'] };
+  }
+  return { command: ADAPTER_NAME, args: ['--setup'] };
+}
+
+/**
+ * ACP terminal auth entry point for `oi`'s interactive TUI.
+ * Advertised only when the client enables `clientCapabilities.auth.terminal === true`
+ * (or legacy `clientCapabilities._meta['terminal-auth'] === true`). Legacy `_meta`
+ * launch metadata is included only for clients requesting `_meta['terminal-auth']`.
+ */
+export function buildTerminalAuthMethods(
+  options: { legacyTerminalAuth?: boolean } = {}
+): Array<Record<string, unknown>> {
+  const method: Record<string, unknown> = {
+    id: 'oi-setup',
+    name: 'Set up oi',
+    description: 'Open the oi terminal UI to add a model provider or sign in',
+    type: 'terminal',
+    args: ['--setup'],
+  };
+  if (options.legacyTerminalAuth === true) {
+    method['_meta'] = {
+      'terminal-auth': { ...resolveSelfSetupLaunch(), label: 'Set up oi' },
+    };
+  }
+  return [method];
 }
 
 /**
@@ -89,12 +115,15 @@ export function buildLodyExtensionCapabilities(): LodyExtensionCapabilities {
  */
 export function buildInitializeResponse(
   upstreamResult: unknown,
-  options: { terminalAuth?: boolean } = {}
+  options: { terminalAuth?: boolean; legacyTerminalAuth?: boolean } = {}
 ): Record<string, unknown> {
   const upstream = isRecord(upstreamResult) ? upstreamResult : {};
   const upstreamInfo = isRecord(upstream['agentInfo']) ? upstream['agentInfo'] : {};
   const upstreamVersion =
     typeof upstreamInfo['version'] === 'string' ? upstreamInfo['version'] : 'unknown';
+
+  const advertiseTerminalAuth =
+    options.terminalAuth === true || options.legacyTerminalAuth === true;
 
   return {
     protocolVersion: 1,
@@ -119,7 +148,9 @@ export function buildInitializeResponse(
         lody: buildLodyExtensionCapabilities(),
       },
     },
-    authMethods: options.terminalAuth === true ? buildTerminalAuthMethods() : [],
+    authMethods: advertiseTerminalAuth
+      ? buildTerminalAuthMethods({ legacyTerminalAuth: options.legacyTerminalAuth === true })
+      : [],
     agentInfo: {
       name: ADAPTER_NAME,
       title: 'oi (Lody ACP)',

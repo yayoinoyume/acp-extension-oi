@@ -37,7 +37,7 @@ this repository never imports Lody workspace packages and never reimplements oi.
 - `src/capabilities.ts` is the only source of advertised Core capabilities.
   Never advertise an unimplemented one (`sessionActivity`, plan mode, steering
   and the other exclusions stay off). The terminal `oi-setup` auth method is
-  advertised only when the client enables `terminal`.
+  advertised only when the client enables `auth.terminal` (or legacy `_meta["terminal-auth"]`).
 - `src/subagents.ts` translates oi child sessions into Core subagent
   events/list/cancel. `_meta.lody.subagentRunId` is emitted only after the
   client negotiates `subagentEvents`.

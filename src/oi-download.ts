@@ -1,19 +1,26 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import {
+  accessSync,
   chmodSync,
+  constants as fsConstants,
+  createReadStream,
+  createWriteStream,
   existsSync,
   mkdirSync,
-  readFileSync,
   renameSync,
   rmSync,
-  writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 
 /** oi release pinned by this adapter. Update together with the SHA table below. */
 export const OI_VERSION = '0.1.16';
+
+/** Hard upper bound for a single oi binary download (200 MiB). */
+export const MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024;
 
 export interface OiBinaryTarget {
   asset: string;
@@ -51,6 +58,24 @@ const OI_BINARIES: Record<string, OiBinaryTarget> = {
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
+function isErrorCode(err: unknown, ...codes: string[]): boolean {
+  const code = (err as NodeJS.ErrnoException | null | undefined)?.code;
+  return typeof code === 'string' && codes.includes(code);
+}
+
+function validateDownloadUrl(rawUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid oi download URL: ${rawUrl}`);
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error(`Unsupported oi download URL scheme: ${parsed.protocol}`);
+  }
+  return parsed.href;
+}
+
 export function oiPlatformKey(
   platform: string = process.platform,
   arch: string = process.arch
@@ -69,16 +94,21 @@ export function oiBinaryTarget(
 
 export function resolveOiDownloadUrl(asset: string, env: NodeJS.ProcessEnv = process.env): string {
   const base = env['OI_DOWNLOAD_BASE_URL']?.trim();
-  if (base) return `${base.replace(/\/+$/, '')}/${asset}`;
-  return `https://github.com/egoist/oi/releases/download/v${OI_VERSION}/${asset}`;
+  const url = base
+    ? `${base.replace(/\/+$/, '')}/${asset}`
+    : `https://github.com/egoist/oi/releases/download/v${OI_VERSION}/${asset}`;
+  return validateDownloadUrl(url);
 }
 
-export function resolveOiCacheRoot(env: NodeJS.ProcessEnv = process.env): string {
+export function resolveOiCacheRoot(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: string = process.platform
+): string {
   const explicit = env['ACP_EXTENSION_OI_CACHE_DIR']?.trim();
   if (explicit) return explicit;
   const xdg = env['XDG_CACHE_HOME']?.trim();
   if (xdg) return xdg;
-  if (process.platform === 'win32') {
+  if (platform === 'win32') {
     const local = env['LOCALAPPDATA']?.trim();
     if (local) return local;
   }
@@ -90,25 +120,88 @@ export function resolveOiCachePath(
   binary: string,
   env: NodeJS.ProcessEnv = process.env
 ): string {
-  return path.join(resolveOiCacheRoot(env), 'acp-extension-oi', 'oi', OI_VERSION, platformKey, binary);
+  const platform = platformKey.split('-')[0] || process.platform;
+  return path.join(
+    resolveOiCacheRoot(env, platform),
+    'acp-extension-oi',
+    'oi',
+    OI_VERSION,
+    platformKey,
+    binary
+  );
 }
 
 export async function sha256File(file: string): Promise<string> {
-  const data = readFileSync(file);
-  return createHash('sha256').update(data).digest('hex');
+  const hash = createHash('sha256');
+  await pipeline(createReadStream(file), hash);
+  return hash.digest('hex');
 }
 
-function downloadWithFetch(
+function makeAbortError(signal?: AbortSignal): Error {
+  const reason = signal?.reason;
+  if (reason instanceof Error) return reason;
+  const err = new Error(typeof reason === 'string' ? reason : 'download aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+function ensureExecutable(file: string): void {
+  if (process.platform === 'win32') return;
+  try {
+    accessSync(file, fsConstants.X_OK);
+    return;
+  } catch {
+    // Not executable yet; attempt chmod below
+  }
+  try {
+    chmodSync(file, 0o755);
+  } catch (err) {
+    if (isErrorCode(err, 'EROFS', 'EPERM', 'EACCES')) return;
+    throw err;
+  }
+}
+
+async function downloadWithFetch(
   url: string,
   tmp: string,
-  fetchImpl: FetchLike
+  fetchImpl: FetchLike,
+  signal?: AbortSignal,
+  maxBytes: number = MAX_DOWNLOAD_BYTES
 ): Promise<void> {
-  return fetchImpl(url, { redirect: 'follow', signal: AbortSignal.timeout(20_000) }).then(
-    async (response) => {
-      if (!response.ok) throw new Error(`HTTP ${response.status} ${response.statusText}`);
-      writeFileSync(tmp, Buffer.from(await response.arrayBuffer()), { mode: 0o600 });
-    }
-  );
+  if (signal?.aborted) throw makeAbortError(signal);
+  const timeoutSignal = AbortSignal.timeout(20_000);
+  const combined = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+
+  const response = await fetchImpl(url, { redirect: 'follow', signal: combined });
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error(`HTTP ${response.status} ${response.statusText}`);
+  }
+  const contentLength = Number(response.headers.get('content-length') ?? '');
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new Error(`Download exceeds maximum allowed size (${maxBytes} bytes)`);
+  }
+
+  let received = 0;
+  const sizeLimiter = new Transform({
+    transform(chunk: Buffer, _encoding, callback) {
+      received += chunk.length;
+      if (received > maxBytes) {
+        callback(new Error(`Download exceeds maximum allowed size (${maxBytes} bytes)`));
+        return;
+      }
+      callback(null, chunk);
+    },
+  });
+
+  const source = response.body
+    ? Readable.fromWeb(response.body as unknown as import('node:stream/web').ReadableStream)
+    : Readable.from([Buffer.from(await response.arrayBuffer())]);
+
+  await pipeline(source, sizeLimiter, createWriteStream(tmp, { mode: 0o600 }), {
+    signal: combined,
+  });
 }
 
 /**
@@ -120,37 +213,86 @@ function downloadWithFetch(
 function downloadWithCurl(
   url: string,
   tmp: string,
-  env: NodeJS.ProcessEnv
+  env: NodeJS.ProcessEnv,
+  signal?: AbortSignal,
+  maxBytes: number = MAX_DOWNLOAD_BYTES
 ): Promise<boolean> {
+  if (signal?.aborted) return Promise.reject(makeAbortError(signal));
   return new Promise<boolean>((resolve, reject) => {
     const child = spawn(
       'curl',
       [
         '-q',
         '-fsSL',
+        '--proto', '=http,https',
+        '--proto-redir', '=http,https',
+        '--max-filesize', String(maxBytes),
         '--retry', '1',
         '--retry-delay', '1',
         '--retry-max-time', '30',
         '--connect-timeout', '10',
         '--max-time', '20',
         '-o', tmp,
+        '--',
         url,
       ],
       { stdio: ['ignore', 'ignore', 'pipe'], env }
     );
+
     let stderr = '';
     child.stderr?.on('data', (chunk: Buffer) => {
       stderr = (stderr + chunk.toString()).slice(-4096);
     });
+
+    let settled = false;
+    const cleanup = () => {
+      signal?.removeEventListener('abort', onAbort);
+    };
+    const onAbort = () => {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // Ignore if already exited
+      }
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
     child.once('error', (err: NodeJS.ErrnoException) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       if (err.code === 'ENOENT' || err.code === 'EINVAL' || err.code === 'EPERM') resolve(false);
       else reject(err);
     });
-    child.once('exit', (code) => {
-      if (code === 0) resolve(true);
-      else reject(new Error(`curl exited with ${code}${stderr ? `: ${stderr.trim()}` : ''}`));
+    child.once('close', (code, exitSignal) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (signal?.aborted) {
+        reject(makeAbortError(signal));
+        return;
+      }
+      if (code === 0) {
+        resolve(true);
+      } else {
+        const status = code !== null ? `code ${code}` : `signal ${exitSignal ?? 'unknown'}`;
+        reject(new Error(`curl exited with ${status}${stderr ? `: ${stderr.trim()}` : ''}`));
+      }
     });
   });
+}
+
+function safeUnlink(file: string): void {
+  try {
+    rmSync(file, { force: true });
+  } catch {
+    // Never mask a primary error during temp cleanup
+  }
+}
+
+export interface DownloadOiBinaryOptions {
+  signal?: AbortSignal;
+  maxBytes?: number;
 }
 
 /**
@@ -165,41 +307,75 @@ export async function downloadOiBinary(
   destination: string,
   expectedSha256: string,
   fetchImpl?: FetchLike,
-  env: NodeJS.ProcessEnv = process.env
+  env: NodeJS.ProcessEnv = process.env,
+  options: DownloadOiBinaryOptions = {}
 ): Promise<void> {
+  const safeUrl = validateDownloadUrl(url);
+  const expected = expectedSha256.toLowerCase();
+  const maxBytes = options.maxBytes ?? MAX_DOWNLOAD_BYTES;
+
   mkdirSync(path.dirname(destination), { recursive: true, mode: 0o700 });
   const tmp = `${destination}.tmp-${process.pid}-${randomBytes(12).toString('hex')}`;
   try {
     if (fetchImpl) {
-      await downloadWithFetch(url, tmp, fetchImpl);
+      await downloadWithFetch(safeUrl, tmp, fetchImpl, options.signal, maxBytes);
     } else {
-      const curled = await downloadWithCurl(url, tmp, env);
-      if (!curled) await downloadWithFetch(url, tmp, globalThis.fetch as FetchLike);
+      const curled = await downloadWithCurl(safeUrl, tmp, env, options.signal, maxBytes);
+      if (!curled) {
+        await downloadWithFetch(
+          safeUrl,
+          tmp,
+          globalThis.fetch as FetchLike,
+          options.signal,
+          maxBytes
+        );
+      }
     }
-    const actual = createHash('sha256').update(readFileSync(tmp)).digest('hex');
-    if (actual !== expectedSha256.toLowerCase()) {
+    const actual = await sha256File(tmp);
+    if (actual !== expected) {
       throw new Error(`SHA-256 mismatch: expected ${expectedSha256}, got ${actual}`);
     }
     if (process.platform !== 'win32') chmodSync(tmp, 0o755);
+
     if (existsSync(destination)) {
-      let existing: string;
+      let existing: string | undefined;
       try {
         existing = await sha256File(destination);
       } catch (err) {
-        rmSync(tmp, { force: true });
-        throw new Error(
-          `existing oi is unreadable: ${err instanceof Error ? err.message : String(err)}`
-        );
+        if (!isErrorCode(err, 'ENOENT')) {
+          throw new Error(
+            `existing oi is unreadable: ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
       }
-      if (existing === expectedSha256.toLowerCase()) {
-        rmSync(tmp, { force: true });
+      if (existing === expected) {
+        safeUnlink(tmp);
         return;
       }
-      rmSync(destination, { force: true });
+      if (existing !== undefined) {
+        rmSync(destination, { force: true });
+      }
     }
-    renameSync(tmp, destination);
+
+    try {
+      renameSync(tmp, destination);
+    } catch (err) {
+      if (isErrorCode(err, 'EPERM', 'EBUSY', 'EEXIST', 'EACCES')) {
+        let winner: string | undefined;
+        try {
+          winner = await sha256File(destination);
+        } catch {
+          // Re-throw original rename error below
+        }
+        if (winner === expected) {
+          safeUnlink(tmp);
+          return;
+        }
+      }
+      throw err;
+    }
   } catch (err) {
-    rmSync(tmp, { force: true });
+    safeUnlink(tmp);
     throw err;
   }
 }
@@ -210,6 +386,7 @@ export interface EnsureOiBinaryOptions {
   fetchImpl?: FetchLike;
   platform?: string;
   arch?: string;
+  signal?: AbortSignal;
 }
 
 /**
@@ -219,6 +396,8 @@ export interface EnsureOiBinaryOptions {
  * on PATH is tried as a last resort.
  */
 export async function ensureOiBinary(options: EnsureOiBinaryOptions = {}): Promise<string> {
+  if (options.signal?.aborted) throw makeAbortError(options.signal);
+
   const env = options.env ?? process.env;
   const explicit = options.explicitPath?.trim() || env['OI_PATH']?.trim();
   if (explicit) return explicit;
@@ -240,24 +419,30 @@ export async function ensureOiBinary(options: EnsureOiBinaryOptions = {}): Promi
     try {
       actual = await sha256File(destination);
     } catch (err) {
-      process.stderr.write(
-        `acp-extension-oi: cached oi is unreadable (${err instanceof Error ? err.message : String(err)}); falling back to "oi" on PATH\n`
-      );
-      return 'oi';
+      if (!isErrorCode(err, 'ENOENT')) {
+        process.stderr.write(
+          `acp-extension-oi: cached oi is unreadable (${err instanceof Error ? err.message : String(err)}); falling back to "oi" on PATH\n`
+        );
+        return 'oi';
+      }
     }
     if (actual === target.sha256) {
-      if (process.platform !== 'win32') chmodSync(destination, 0o755);
+      ensureExecutable(destination);
       return destination;
     }
-    try {
-      rmSync(destination, { force: true });
-    } catch (err) {
-      process.stderr.write(
-        `acp-extension-oi: cannot replace cached oi (${err instanceof Error ? err.message : String(err)}); falling back to "oi" on PATH\n`
-      );
-      return 'oi';
+    if (actual !== undefined) {
+      try {
+        rmSync(destination, { force: true });
+      } catch (err) {
+        process.stderr.write(
+          `acp-extension-oi: cannot replace cached oi (${err instanceof Error ? err.message : String(err)}); falling back to "oi" on PATH\n`
+        );
+        return 'oi';
+      }
     }
   }
+
+  if (options.signal?.aborted) throw makeAbortError(options.signal);
 
   process.stderr.write(`acp-extension-oi: downloading oi ${OI_VERSION} (${platform}/${arch})...\n`);
   try {
@@ -266,10 +451,12 @@ export async function ensureOiBinary(options: EnsureOiBinaryOptions = {}): Promi
       destination,
       target.sha256,
       options.fetchImpl,
-      env
+      env,
+      { signal: options.signal }
     );
     return destination;
   } catch (err) {
+    if (options.signal?.aborted) throw err;
     process.stderr.write(
       `acp-extension-oi: could not download oi ${OI_VERSION} (${err instanceof Error ? err.message : String(err)}); falling back to "oi" on PATH\n`
     );

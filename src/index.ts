@@ -150,7 +150,39 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const oiPath = await ensureOiBinary({ explicitPath: parsed.oiPath });
+  const startupAbort = new AbortController();
+  let startupSignal: NodeJS.Signals | null = null;
+  const onStartupSignal = (sig: NodeJS.Signals) => {
+    startupSignal ??= sig;
+    startupAbort.abort();
+  };
+  process.on('SIGTERM', onStartupSignal);
+  process.on('SIGINT', onStartupSignal);
+  process.on('SIGHUP', onStartupSignal);
+
+  let oiPath: string;
+  try {
+    oiPath = await ensureOiBinary({
+      explicitPath: parsed.oiPath,
+      signal: startupAbort.signal,
+    });
+  } catch (err) {
+    if (startupSignal) {
+      exitBySignal(startupSignal);
+      return;
+    }
+    throw err;
+  } finally {
+    process.off('SIGTERM', onStartupSignal);
+    process.off('SIGINT', onStartupSignal);
+    process.off('SIGHUP', onStartupSignal);
+  }
+
+  if (startupSignal) {
+    exitBySignal(startupSignal);
+    return;
+  }
+
   if (parsed.setup) {
     process.exit(await runOiSetup(oiPath));
   }

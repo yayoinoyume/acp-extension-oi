@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { constants as osConstants } from 'node:os';
 
 export interface RunOiSetupOptions {
   env?: NodeJS.ProcessEnv;
@@ -25,14 +26,53 @@ export async function runOiSetup(
       stdio: 'inherit',
       env: { ...(options.env ?? process.env), OI_NO_UPDATE: '1' },
     });
+
+    // Keep the wrapper alive on SIGINT so oi's interactive TUI can handle Ctrl-C
+    // and restore terminal raw mode cleanly; forward SIGTERM/SIGHUP to the child.
+    const onSigint = () => {};
+    const onSigterm = () => {
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // Ignore if child already exited
+      }
+    };
+    const onSighup = () => {
+      try {
+        child.kill('SIGHUP');
+      } catch {
+        // Ignore if child already exited
+      }
+    };
+
+    process.on('SIGINT', onSigint);
+    process.on('SIGTERM', onSigterm);
+    process.on('SIGHUP', onSighup);
+
+    let settled = false;
+    const finish = (exitCode: number) => {
+      if (settled) return;
+      settled = true;
+      process.off('SIGINT', onSigint);
+      process.off('SIGTERM', onSigterm);
+      process.off('SIGHUP', onSighup);
+      resolve(exitCode);
+    };
+
     child.once('error', (err) => {
       process.stderr.write(
         `acp-extension-oi: could not start oi setup (${err.message}). Install oi from https://oi.egoist.dev/install.sh or set OI_PATH / --oi-path.\n`
       );
-      resolve(1);
+      finish(1);
     });
-    child.once('exit', (code, signal) => {
-      resolve(code ?? (signal ? 1 : 0));
+    child.once('close', (code, signal) => {
+      if (code !== null) {
+        finish(code);
+      } else if (signal) {
+        finish(128 + (osConstants.signals[signal] ?? 1));
+      } else {
+        finish(0);
+      }
     });
   });
 }

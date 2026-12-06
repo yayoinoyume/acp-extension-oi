@@ -225,6 +225,11 @@ describe('OiAcpProxy end-to-end regressions', () => {
         .map((n) => n.params.update._meta.lody.turnId);
       expect(loadedTurnIds.length).toBeGreaterThanOrEqual(2);
 
+      // Verify authenticate is rejected cleanly with -32600 (terminal auth only)
+      await expect(h.call('authenticate', { methodId: 'oi-setup' })).rejects.toMatchObject({
+        code: -32600,
+      });
+
       // Verify unknown internal _oi/* methods are NOT blindly exposed downstream
       await expect(h.call('_oi/debug_env', {})).rejects.toMatchObject({ code: -32601 });
 
